@@ -236,7 +236,11 @@ func (m *FaceManager) Status(ctx context.Context, root string) (*FaceStatus, err
 	if st.Unassigned, err = store.CountFacesUnassigned(ctx, m.CrowdLimit()); err != nil {
 		return nil, err
 	}
-	if p := m.prov(); p != nil {
+	if st.ProgressTotal > 0 {
+		// A detection pass is running: it knows what is left, and listing
+		// unscanned photos would compete with it for the disk.
+		st.Pending = st.ProgressTotal - st.ProgressDone
+	} else if p := m.prov(); p != nil {
 		files, err := store.FilesToScan(ctx, p.Name(), p.Version())
 		if err != nil {
 			return nil, err
@@ -269,7 +273,7 @@ func (m *FaceManager) Pending(ctx context.Context, root string) (int, error) {
 // Pass returns ErrFacesDisabled when the face capability is off or when no
 // model has been installed yet. In the latter case the error message is more
 // specific.
-func (m *FaceManager) Pass(ctx context.Context, root string) (int, error) {
+func (m *FaceManager) Pass(ctx context.Context, root string) (scannedOut int, errOut error) {
 	if !m.Enabled() {
 		return 0, ErrFacesDisabled
 	}
@@ -286,6 +290,13 @@ func (m *FaceManager) Pass(ctx context.Context, root string) (int, error) {
 	// check after binding catches a switch-off while this pass was queued.
 	ctx, stop := m.stop.bind(ctx)
 	defer stop()
+	// Stopped by the switch (or shutdown) inside a query: a quiet stop, not a
+	// failure.
+	defer func() {
+		if errOut != nil && ctx.Err() != nil {
+			errOut = ErrFacesDisabled
+		}
+	}()
 	if !m.Enabled() {
 		return 0, ErrFacesDisabled
 	}
@@ -411,7 +422,13 @@ func (m *FaceManager) scanFile(ctx context.Context, store *FaceStore, prov FaceP
 		m.logger.Warn("face scan: cannot decode photo; skipping it", "path", uf.RelPath, "error", err)
 		return store.RecordFaceScan(ctx, uf.FileID, prov.Name(), prov.Version(), nil)
 	}
+	if ctx.Err() != nil {
+		return nil // switched off while the photo was read: stop here
+	}
 	boxes, err := prov.Detect(img)
+	if ctx.Err() != nil {
+		return nil
+	}
 	if err != nil {
 		m.logger.Warn("face scan: detection failed", "path", uf.RelPath, "error", err)
 		return nil
@@ -422,6 +439,9 @@ func (m *FaceManager) scanFile(ctx context.Context, store *FaceStore, prov FaceP
 		// too unreliable to group and would only clutter "Who is this?".
 		if box.Width < m.cfg.MinSize || box.Height < m.cfg.MinSize {
 			continue
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		desc, err := prov.Embed(img, box)
 		if err != nil {
@@ -481,7 +501,7 @@ type FaceClusterResult struct {
 // changed; untouched "Person N" groups are rebuilt so the result does not
 // depend on the order photos were scanned in and follows the current
 // threshold. Running it again without new faces changes nothing.
-func (m *FaceManager) ClusterPass(ctx context.Context, root string) (*FaceClusterResult, error) {
+func (m *FaceManager) ClusterPass(ctx context.Context, root string) (resOut *FaceClusterResult, errOut error) {
 	if !m.Enabled() {
 		return nil, ErrFacesDisabled
 	}
@@ -491,6 +511,11 @@ func (m *FaceManager) ClusterPass(ctx context.Context, root string) (*FaceCluste
 	defer m.passMu.Unlock()
 	ctx, stop := m.stop.bind(ctx)
 	defer stop()
+	defer func() {
+		if errOut != nil && ctx.Err() != nil {
+			errOut = ErrFacesDisabled
+		}
+	}()
 	if !m.Enabled() {
 		return nil, ErrFacesDisabled
 	}
@@ -508,7 +533,10 @@ func (m *FaceManager) ClusterPass(ctx context.Context, root string) (*FaceCluste
 	if err != nil {
 		return nil, err
 	}
-	plan := planGroups(faces, anchors, auto, m.Threshold())
+	plan, err := planGroupsCtx(ctx, faces, anchors, auto, m.Threshold())
+	if err != nil {
+		return nil, err
+	}
 	if err := store.applyGroupPlan(ctx, faces, plan); err != nil {
 		return nil, err
 	}

@@ -1,6 +1,7 @@
 package ml
 
 import (
+	"context"
 	"math"
 	"sort"
 	"strconv"
@@ -92,6 +93,14 @@ type clusterNode struct {
 // fixed (their exemplars, hand-confirmed first); autoPeople are the untouched
 // automatic groups whose faces are free.
 func planGroups(faces []clusterFace, anchors map[string][]Exemplar, autoPeople map[string]bool, threshold float64) *groupPlan {
+	plan, _ := planGroupsCtx(context.Background(), faces, anchors, autoPeople, threshold)
+	return plan
+}
+
+// planGroupsCtx is planGroups, stopping early (with ctx's error) when ctx
+// ends: comparing every face with every other takes minutes on a small
+// computer, and switching machine learning off must not wait for it.
+func planGroupsCtx(ctx context.Context, faces []clusterFace, anchors map[string][]Exemplar, autoPeople map[string]bool, threshold float64) (*groupPlan, error) {
 	plan := &groupPlan{Assign: map[string]string{}, Covers: map[string]string{}}
 
 	var nodes []clusterNode
@@ -137,7 +146,11 @@ func planGroups(faces []clusterFace, anchors map[string][]Exemplar, autoPeople m
 		}
 		people[pid] = ex
 	}
-	for _, group := range clusterNodes(nodes, threshold) {
+	groups, err := clusterNodes(ctx, nodes, threshold)
+	if err != nil {
+		return nil, err
+	}
+	for _, group := range groups {
 		label := ""
 		var members []int
 		for _, n := range group {
@@ -245,7 +258,7 @@ func planGroups(faces []clusterFace, anchors map[string][]Exemplar, autoPeople m
 		}
 	}
 	sort.Strings(plan.Dropped)
-	return plan
+	return plan, nil
 }
 
 // matchCrowd places the match-only faces: each joins the settled person it
@@ -337,7 +350,7 @@ func meanExemplar(ex []Exemplar) []float32 {
 // clusterNodes groups nodes agglomeratively (see the file comment) and returns
 // the groups as lists of node indexes, in a stable order. Nodes sharing a
 // label start in one group; groups with different labels never merge.
-func clusterNodes(nodes []clusterNode, threshold float64) [][]int {
+func clusterNodes(ctx context.Context, nodes []clusterNode, threshold float64) ([][]int, error) {
 	n := len(nodes)
 	parent := make([]int, n)
 	members := make([][]int, n)
@@ -385,6 +398,9 @@ func clusterNodes(nodes []clusterNode, threshold float64) [][]int {
 	}
 	var edges []edge
 	for a := 0; a < n; a++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		for b := a + 1; b < n; b++ {
 			if nodes[a].label != "" && nodes[b].label != "" {
 				continue // anchor faces are already placed
@@ -452,5 +468,5 @@ func clusterNodes(nodes []clusterNode, threshold float64) [][]int {
 		out = append(out, ms)
 	}
 	sort.Slice(out, func(a, b int) bool { return out[a][0] < out[b][0] })
-	return out
+	return out, nil
 }
