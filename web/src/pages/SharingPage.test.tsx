@@ -28,7 +28,7 @@ const shares = {
       resource_key: 'library:lib1',
       capabilities: ['read' as const, 'download' as const],
       has_password: true,
-      expires_at: '2026-12-01T00:00:00Z',
+      expires_at: '2099-12-01T00:00:00Z',
       created_at: '2026-01-01T00:00:00Z',
     },
   ],
