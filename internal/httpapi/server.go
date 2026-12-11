@@ -243,6 +243,7 @@ func (s *Server) Handler() http.Handler {
 			mux.Handle("GET /api/v1/libraries/{id}/faces", s.withAuth(allowAny, s.handleListFaces))
 			mux.Handle("GET /api/v1/libraries/{id}/faces/{faceID}/image", s.withAuth(allowAny, s.handleFaceImage))
 			mux.Handle("DELETE /api/v1/libraries/{id}/faces/{faceID}", s.withAuth(allowAny, s.handleDeleteFace))
+			mux.Handle("POST /api/v1/libraries/{id}/faces/delete", s.withAuth(allowAny, s.handleDeleteFaces))
 		}
 
 		// Permissions and shares administration (library scope).

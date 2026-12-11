@@ -3,6 +3,7 @@ package httpapi
 import (
 	"context"
 	"errors"
+	"fmt"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
@@ -281,6 +282,36 @@ func (s *Server) handleDeleteFace(w http.ResponseWriter, r *http.Request, u *aut
 		return
 	}
 	writeJSON(w, s.logger, http.StatusOK, map[string]any{"deleted": true})
+}
+
+// maxBulkFaces caps one bulk request; the page sends larger selections in parts.
+const maxBulkFaces = 5000
+
+// handleDeleteFaces — POST /api/v1/libraries/{id}/faces/delete
+// Body {"face_ids": [...]}: removes those faces for good, in one transaction.
+func (s *Server) handleDeleteFaces(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	lib, ok := s.facesLib(w, r, u, true)
+	if !ok || !s.requireCap(w, r, u, authz.LibraryKey(lib.ID), authz.CapDelete) {
+		return
+	}
+	var body struct {
+		FaceIDs []string `json:"face_ids"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
+		return
+	}
+	if len(body.FaceIDs) == 0 || len(body.FaceIDs) > maxBulkFaces {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest,
+			CodeBadRequest, fmt.Sprintf("Send between 1 and %d face ids.", maxBulkFaces))
+		return
+	}
+	n, err := s.faces.DeleteFaces(r.Context(), lib.Root, body.FaceIDs)
+	if err != nil {
+		s.writeFaceError(w, r, err)
+		return
+	}
+	writeJSON(w, s.logger, http.StatusOK, map[string]any{"deleted": n})
 }
 
 // handleSetPersonCover — POST /api/v1/libraries/{id}/people/{personID}/cover

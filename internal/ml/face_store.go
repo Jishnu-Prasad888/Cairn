@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -667,6 +668,58 @@ func (s *FaceStore) DeleteFace(ctx context.Context, faceID string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// DeleteFaces removes many faces at once, like DeleteFace for each: none of
+// them is detected again. IDs that do not exist are skipped. Returns how many
+// were removed.
+func (s *FaceStore) DeleteFaces(ctx context.Context, faceIDs []string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("delete faces begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	owners := map[string]bool{}
+	removed := 0
+	const chunk = 500
+	for start := 0; start < len(faceIDs); start += chunk {
+		ids := faceIDs[start:min(start+chunk, len(faceIDs))]
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		in := "?" + strings.Repeat(",?", len(ids)-1)
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT person_id FROM person_faces WHERE face_id IN (`+in+`)`, args...)
+		if err != nil {
+			return 0, fmt.Errorf("delete faces lookup: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return 0, fmt.Errorf("delete faces lookup: %w", err)
+			}
+			owners[id] = true
+		}
+		if err := rows.Close(); err != nil {
+			return 0, fmt.Errorf("delete faces lookup: %w", err)
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM faces WHERE id IN (`+in+`)`, args...)
+		if err != nil {
+			return 0, fmt.Errorf("delete faces: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		removed += int(n)
+	}
+	ids := make([]string, 0, len(owners))
+	for id := range owners {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if err := tidyPeopleTx(ctx, tx, ids...); err != nil {
+		return 0, err
+	}
+	return removed, tx.Commit()
 }
 
 // DeletePersonAndFaces removes a person together with every face assigned to

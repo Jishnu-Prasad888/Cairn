@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,6 +158,7 @@ func TestFaceEndpointsRequireAdmin(t *testing.T) {
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/ml/faces/pass"},
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/ml/faces/cluster"},
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/ml/faces/purge"},
+		{http.MethodPost, "/api/v1/libraries/" + libID + "/faces/delete"},
 	} {
 		rec := fresh.roundTrip(t, req.method, req.path, "")
 		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
@@ -407,6 +409,20 @@ func TestFaceStatusPassClusterAndPurge(t *testing.T) {
 		t.Fatalf("delete person = %d body=%s", rec.Code, rec.Body.String())
 	}
 	waitForFaceStatus(t, client, libID, func(s ml.FaceStatus) bool { return s.People == 1 })
+
+	// Bulk delete: an empty list is refused; one of Mom's faces goes for good.
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/faces/delete", `{"face_ids":[]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("bulk delete with no ids = %d, want 400", rec.Code)
+	}
+	before := waitForFaceStatus(t, client, libID, func(ml.FaceStatus) bool { return true })
+	gone := detail.Faces[1]["id"].(string)
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/faces/delete",
+		`{"face_ids":["`+gone+`","no-such-face"]}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deleted":1`) {
+		t.Fatalf("bulk delete = %d body=%s; want 1 deleted", rec.Code, rec.Body.String())
+	}
+	waitForFaceStatus(t, client, libID, func(s ml.FaceStatus) bool { return s.Faces == before.Faces-1 })
 
 	// Purge removes all faces but keeps Mom.
 	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/ml/faces/purge", "")

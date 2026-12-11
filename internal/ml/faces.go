@@ -692,6 +692,19 @@ func (m *FaceManager) DeleteFace(ctx context.Context, root, faceID string) error
 	return NewFaceStore(db.DB()).DeleteFace(ctx, faceID)
 }
 
+// DeleteFaces removes many detected faces for good; see FaceStore.DeleteFaces.
+func (m *FaceManager) DeleteFaces(ctx context.Context, root string, faceIDs []string) (int, error) {
+	if !m.Enabled() {
+		return 0, ErrFacesDisabled
+	}
+	db, err := openLibraryDB(root)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = db.Close() }()
+	return NewFaceStore(db.DB()).DeleteFaces(ctx, faceIDs)
+}
+
 // RegroupSoon runs a grouping pass for the library in the background, so a
 // hand edit (a new person, a moved face, a merge) is taken into account at
 // once. Requests that arrive while one is already waiting are folded into it.

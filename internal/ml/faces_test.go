@@ -560,6 +560,51 @@ func TestHoldsAndDeletesStick(t *testing.T) {
 	}
 }
 
+// Deleting several faces at once removes them for good, skips unknown ids,
+// and drops an automatic person left with no face.
+func TestDeleteFacesInBulk(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	var files []imgSeed
+	for i, name := range []string{"a.png", "b.png", "c.png", "d.png"} {
+		img := image.NewRGBA(image.Rect(0, 0, 200, 200))
+		img.Set(40, 40, color.RGBA{R: 250, G: 250, B: 250, A: 255})
+		files = append(files, imgSeed{id: string(rune('a' + i)), rel: name, img: img})
+	}
+	seedFiles(t, root, files)
+	m := ml.NewFaceManager(tLog(), ml.FaceConfig{Enabled: true, Workers: 1, MinSize: 20, Threshold: 0.9}, fakeFaceProvider{})
+	if _, err := m.Pass(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ClusterPass(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	people, _ := m.People(ctx, root)
+	if len(people) != 1 || people[0].FaceCount != 4 {
+		t.Fatalf("people = %+v; want one person with 4 faces", people)
+	}
+	faces, _ := m.PersonFaces(ctx, root, people[0].ID)
+
+	n, err := m.DeleteFaces(ctx, root, []string{faces[0].ID, faces[1].ID, "no-such-face"})
+	if err != nil || n != 2 {
+		t.Fatalf("DeleteFaces = %d, %v; want 2", n, err)
+	}
+	if people, _ := m.People(ctx, root); len(people) != 1 || people[0].FaceCount != 2 {
+		t.Fatalf("after deleting two: people = %+v; want one person with 2 faces", people)
+	}
+	if n, err := m.Pass(ctx, root); err != nil || n != 0 {
+		t.Errorf("Pass after delete = %d, %v; want nothing re-detected", n, err)
+	}
+
+	// The rest goes too, and the automatic person with it.
+	if n, err := m.DeleteFaces(ctx, root, []string{faces[2].ID, faces[3].ID}); err != nil || n != 2 {
+		t.Fatalf("DeleteFaces = %d, %v; want 2", n, err)
+	}
+	if st, _ := m.Status(ctx, root); st.Faces != 0 || st.People != 0 {
+		t.Errorf("status = %+v; want no faces and no people", st)
+	}
+}
+
 // Images wait until a full batch has piled up, however they arrived (the
 // indexer cannot tell uploads from files moved in by hand), and the stored
 // batch size survives a restart.
