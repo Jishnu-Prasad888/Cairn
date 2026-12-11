@@ -3,11 +3,13 @@ package ml_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -602,6 +604,89 @@ func TestDeleteFacesInBulk(t *testing.T) {
 	}
 	if st, _ := m.Status(ctx, root); st.Faces != 0 || st.People != 0 {
 		t.Errorf("status = %+v; want no faces and no people", st)
+	}
+}
+
+// Hand edits made while grouping writes in the background must not fail with
+// "database is locked": they wait and try again.
+func TestHandEditsSurviveConcurrentGrouping(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	var files []imgSeed
+	for i := 0; i < 16; i++ {
+		img := image.NewRGBA(image.Rect(0, 0, 200, 200))
+		img.Set(40, 40, color.RGBA{R: 250, G: 250, B: 250, A: 255})
+		files = append(files, imgSeed{id: fmt.Sprintf("f%02d", i), rel: fmt.Sprintf("p%02d.png", i), img: img})
+	}
+	seedFiles(t, root, files)
+	m := ml.NewFaceManager(tLog(), ml.FaceConfig{Enabled: true, Workers: 1, MinSize: 20, Threshold: 0.9}, fakeFaceProvider{})
+	if _, err := m.Pass(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ClusterPass(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	people, _ := m.People(ctx, root)
+	faces, _ := m.PersonFaces(ctx, root, people[0].ID)
+	target, err := m.CreatePerson(ctx, root, "Asha")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	grouping := make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				grouping <- nil
+				return
+			default:
+			}
+			if _, err := m.ClusterPass(ctx, root); err != nil {
+				grouping <- err
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, len(faces)*2)
+	for w := 0; w < 4; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := w; i < len(faces); i += 4 {
+				if err := m.AssignFaces(ctx, root, target.ID, []string{faces[i].ID}); err != nil {
+					errs <- err
+				}
+				if err := m.UnassignFaces(ctx, root, target.ID, []string{faces[i].ID}); err != nil {
+					errs <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(stop)
+	if err := <-grouping; err != nil {
+		t.Fatalf("grouping: %v", err)
+	}
+	close(errs)
+	for err := range errs {
+		t.Errorf("hand edit failed: %v", err)
+	}
+
+	// And a bulk move puts every face on the person in one go.
+	ids := make([]string, len(faces))
+	for i, f := range faces {
+		ids[i] = f.ID
+	}
+	if err := m.AssignFaces(ctx, root, target.ID, ids); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := m.PersonFaces(ctx, root, target.ID)
+	if len(got) != len(faces) {
+		t.Errorf("Asha has %d faces, want %d", len(got), len(faces))
 	}
 }
 

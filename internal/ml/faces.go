@@ -810,6 +810,33 @@ func (m *FaceManager) AssignFace(ctx context.Context, root, personID, faceID str
 	return NewFaceStore(db.DB()).AssignPerson(ctx, personID, faceID, "manual")
 }
 
+// AssignFaces places several faces on a person at once, by hand.
+func (m *FaceManager) AssignFaces(ctx context.Context, root, personID string, faceIDs []string) error {
+	if !m.Enabled() {
+		return ErrFacesDisabled
+	}
+	db, err := openLibraryDB(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	return NewFaceStore(db.DB()).AssignFaces(ctx, personID, faceIDs, "manual")
+}
+
+// UnassignFaces takes several faces off a person at once; faces not on them
+// are skipped.
+func (m *FaceManager) UnassignFaces(ctx context.Context, root, personID string, faceIDs []string) error {
+	if !m.Enabled() {
+		return ErrFacesDisabled
+	}
+	db, err := openLibraryDB(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	return NewFaceStore(db.DB()).UnassignFaces(ctx, personID, faceIDs, false)
+}
+
 // UnassignFace frees a face from a person (it becomes cluster-eligible).
 func (m *FaceManager) UnassignFace(ctx context.Context, root, personID, faceID string) error {
 	if !m.Enabled() {

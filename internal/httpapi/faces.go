@@ -294,24 +294,72 @@ func (s *Server) handleDeleteFaces(w http.ResponseWriter, r *http.Request, u *au
 	if !ok || !s.requireCap(w, r, u, authz.LibraryKey(lib.ID), authz.CapDelete) {
 		return
 	}
-	var body struct {
-		FaceIDs []string `json:"face_ids"`
-	}
-	if err := readJSON(w, r, &body); err != nil {
-		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
+	ids, ok := s.readFaceIDs(w, r)
+	if !ok {
 		return
 	}
-	if len(body.FaceIDs) == 0 || len(body.FaceIDs) > maxBulkFaces {
-		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest,
-			CodeBadRequest, fmt.Sprintf("Send between 1 and %d face ids.", maxBulkFaces))
-		return
-	}
-	n, err := s.faces.DeleteFaces(r.Context(), lib.Root, body.FaceIDs)
+	n, err := s.faces.DeleteFaces(r.Context(), lib.Root, ids)
 	if err != nil {
 		s.writeFaceError(w, r, err)
 		return
 	}
 	writeJSON(w, s.logger, http.StatusOK, map[string]any{"deleted": n})
+}
+
+// readFaceIDs reads {"face_ids": [...]} and checks its size, answering 400
+// itself when it is wrong.
+func (s *Server) readFaceIDs(w http.ResponseWriter, r *http.Request) ([]string, bool) {
+	var body struct {
+		FaceIDs []string `json:"face_ids"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
+		return nil, false
+	}
+	if len(body.FaceIDs) == 0 || len(body.FaceIDs) > maxBulkFaces {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest,
+			CodeBadRequest, fmt.Sprintf("Send between 1 and %d face ids.", maxBulkFaces))
+		return nil, false
+	}
+	return body.FaceIDs, true
+}
+
+// handleAssignFaces — POST /api/v1/libraries/{id}/people/{personID}/faces
+// Body {"face_ids": [...]}: places them all on the person in one transaction.
+func (s *Server) handleAssignFaces(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	lib, ok := s.facesLib(w, r, u, true)
+	if !ok || !s.requireCap(w, r, u, authz.LibraryKey(lib.ID), authz.CapEdit) {
+		return
+	}
+	ids, ok := s.readFaceIDs(w, r)
+	if !ok {
+		return
+	}
+	if err := s.faces.AssignFaces(r.Context(), lib.Root, r.PathValue("personID"), ids); err != nil {
+		s.writeFaceError(w, r, err)
+		return
+	}
+	s.faces.RegroupSoon(lib.Root)
+	writeJSON(w, s.logger, http.StatusOK, map[string]any{"assigned": len(ids)})
+}
+
+// handleUnassignFaces — POST /api/v1/libraries/{id}/people/{personID}/faces/remove
+// Body {"face_ids": [...]}: "not this person" for each, in one transaction.
+func (s *Server) handleUnassignFaces(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	lib, ok := s.facesLib(w, r, u, true)
+	if !ok || !s.requireCap(w, r, u, authz.LibraryKey(lib.ID), authz.CapEdit) {
+		return
+	}
+	ids, ok := s.readFaceIDs(w, r)
+	if !ok {
+		return
+	}
+	if err := s.faces.UnassignFaces(r.Context(), lib.Root, r.PathValue("personID"), ids); err != nil {
+		s.writeFaceError(w, r, err)
+		return
+	}
+	s.faces.RegroupSoon(lib.Root)
+	writeJSON(w, s.logger, http.StatusOK, map[string]any{"unassigned": len(ids)})
 }
 
 // handleSetPersonCover — POST /api/v1/libraries/{id}/people/{personID}/cover

@@ -25,6 +25,7 @@ import {
   clusterFaces,
   createPerson,
   deleteFace,
+  assignFaces,
   deleteFaces as deleteManyFaces,
   deletePerson,
   faceImageUrl,
@@ -38,6 +39,7 @@ import {
   runFacePass,
   setPersonCover,
   unassignFace,
+  unassignFaces,
 } from '../api/queries';
 import type { FaceStatus, FaceSummary, Person } from '../api/types';
 import { ConfirmDialog, Dialog, PromptDialog } from '../components/Dialog';
@@ -55,7 +57,7 @@ import { Icon } from '../components/ui/Icon';
 import { Menu, useMenuButton } from '../components/ui/Menu';
 import { useToast } from '../components/ui/Toast';
 import { FaceSelectionBar, FaceTile } from './faceSelection';
-import { eachLimited, useFaceSelection } from './faceSelectionState';
+import { useFaceSelection } from './faceSelectionState';
 import './PeoplePage.css';
 
 function message(error: unknown): string {
@@ -738,27 +740,23 @@ export default function PeoplePage() {
     people.find((p) => p.id === personId)?.name || 'the person you chose';
   const facesLabel = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'face' : 'faces'}`;
 
-  // Several faces at once. Each move is its own request, a few in flight at a
-  // time; whatever succeeded is shown as done even if one fails.
-  const bulkMove = (
-    faceIds: string[],
-    move: (faceId: string) => Promise<unknown>,
-    done: (n: number) => string,
-  ) => {
+  // Several faces at once: one request moves them all, or none of them.
+  const bulkMove = (faceIds: string[], move: () => Promise<unknown>, done: string) => {
     if (!libraryId || faceIds.length === 0) return;
     setBulkBusy(true);
     setActionError(null);
-    void eachLimited(faceIds, 4, move)
-      .then(({ done: moved, error }) => {
-        hide(moved);
-        if (error !== null) {
-          setActionError(
-            `${moved.length.toLocaleString()} of ${facesLabel(faceIds.length)} done. ${message(error)}`,
-          );
-        } else {
-          toast({ message: done(moved.length), tone: 'success' });
-        }
+    move()
+      .then(() => {
+        hide(faceIds);
+        toast({ message: done, tone: 'success' });
         refreshAfterRegroup();
+      })
+      .catch((e: unknown) => {
+        toast({
+          message: `Could not move ${facesLabel(faceIds.length)}: ${message(e)}`,
+          tone: 'error',
+        });
+        data.reload();
       })
       .finally(() => setBulkBusy(false));
   };
@@ -766,15 +764,15 @@ export default function PeoplePage() {
   const bulkAssign = (faceIds: string[], personId: string) =>
     bulkMove(
       faceIds,
-      (id) => assignFace(libraryId, personId, id),
-      (n) => `Moved ${facesLabel(n)} to ${personName(personId)}.`,
+      () => assignFaces(libraryId, personId, faceIds),
+      `Moved ${facesLabel(faceIds.length)} to ${personName(personId)}.`,
     );
 
   const bulkUnassign = (personId: string, faceIds: string[]) =>
     bulkMove(
       faceIds,
-      (id) => unassignFace(libraryId, personId, id),
-      (n) => `${facesLabel(n)} taken off ${personName(personId)}.`,
+      () => unassignFaces(libraryId, personId, faceIds),
+      `${facesLabel(faceIds.length)} taken off ${personName(personId)}.`,
     );
 
   const startBulkDelete = (faceIds: string[]) => {
@@ -804,12 +802,16 @@ export default function PeoplePage() {
 
   // "New person…" on a face: ask for a name, create them, and place the face.
   const [naming, setNaming] = useState<string[] | null>(null);
+  // The person made for `naming`, so trying again after a failed move does
+  // not create them twice.
+  const [namedPerson, setNamedPerson] = useState<string | null>(null);
   const [namingBusy, setNamingBusy] = useState(false);
   const [namingError, setNamingError] = useState<string | null>(null);
 
   const startNewPerson = (faceIds: string[]) => {
     if (faceIds.length === 0) return;
     setNamingError(null);
+    setNamedPerson(null);
     setNaming(faceIds);
   };
 
@@ -823,12 +825,19 @@ export default function PeoplePage() {
     }
     setNamingBusy(true);
     setNamingError(null);
-    createPerson(libraryId, trimmed)
-      .then((resp) => eachLimited(faceIds, 4, (id) => assignFace(libraryId, resp.person.id, id)))
-      .then(({ done, error }) => {
-        hide(done);
-        if (error !== null) throw error;
+    const person =
+      namedPerson !== null
+        ? Promise.resolve(namedPerson)
+        : createPerson(libraryId, trimmed).then((resp) => {
+            setNamedPerson(resp.person.id);
+            return resp.person.id;
+          });
+    person
+      .then((personId) => assignFaces(libraryId, personId, faceIds))
+      .then(() => {
+        hide(faceIds);
         setNaming(null);
+        setNamedPerson(null);
         toast({
           message: `Added ${trimmed}. Cairn is looking for them in your other photos.`,
           tone: 'success',

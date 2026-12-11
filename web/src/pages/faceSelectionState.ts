@@ -53,30 +53,3 @@ export function useFaceSelection(ids: readonly string[]): FaceSelection {
     },
   };
 }
-
-/**
- * Run `fn` for every id, a few at a time. Returns the ids that succeeded and
- * the first error, so a partial failure still shows what was done.
- */
-export async function eachLimited(
-  ids: readonly string[],
-  limit: number,
-  fn: (id: string) => Promise<unknown>,
-): Promise<{ done: string[]; error: unknown }> {
-  const done: string[] = [];
-  let error: unknown = null;
-  let next = 0;
-  const worker = async () => {
-    while (next < ids.length && error === null) {
-      const id = ids[next++]!;
-      try {
-        await fn(id);
-        done.push(id);
-      } catch (e: unknown) {
-        error ??= e;
-      }
-    }
-  };
-  await Promise.all(Array.from({ length: Math.min(limit, ids.length) }, worker));
-  return { done, error };
-}
