@@ -66,6 +66,10 @@ function Section({
   );
 }
 
+/** Cairn's own palettes are named for it in the swatches: "Light" alone read
+ * as a generic light mode, and left the default orange theme looking absent. */
+const SWATCH_LABELS: Partial<Record<string, string>> = { light: 'Cairn', dark: 'Cairn dark' };
+
 function Row({
   title,
   description,
@@ -290,7 +294,7 @@ export default function SettingsPage() {
               description="A different palette for the whole app. Photos are always viewed on a dark surround."
             >
               <div className="theme-swatches" role="radiogroup" aria-label="Colour theme">
-                {THEMES.filter((t) => t.id !== 'light' && t.id !== 'dark').map((t) => (
+                {THEMES.map((t) => (
                   <label
                     key={t.id}
                     className={theme === t.id ? 'theme-swatch active' : 'theme-swatch'}
@@ -314,7 +318,7 @@ export default function SettingsPage() {
                       <span style={{ background: t.swatch[3] }} />
                     </span>
                     <span className="theme-swatch-label">
-                      {t.label}
+                      {SWATCH_LABELS[t.id] ?? t.label}
                       <span className="theme-swatch-mode">
                         {t.mode === 'dark' ? 'Dark' : 'Light'}
                       </span>
