@@ -157,3 +157,11 @@
   margin: var(--space-3) 0 var(--space-1);
   cursor: pointer;
 }
+
+.people-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3, 12px);
+  margin-block: var(--space-4, 16px);
+}

@@ -2,7 +2,16 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { admin, member, mockApi, noContent, originalFetch, renderPage } from '../../test/harness';
+import { refreshMLSwitch } from '../../api/mlSwitch';
+import {
+  admin,
+  json,
+  member,
+  mockApi,
+  noContent,
+  originalFetch,
+  renderPage,
+} from '../../test/harness';
 import Providers from '../../test/Providers';
 import AppShell from './AppShell';
 
@@ -32,8 +41,14 @@ describe('AppShell', () => {
     vi.restoreAllMocks();
   });
 
-  it('lists every browsing section, in the order a person meets them', () => {
-    mockApi();
+  /** Machine learning on or off, known before the shell renders. */
+  async function mlSwitch(enabled: boolean) {
+    mockApi([(url) => (url.endsWith('/api/v1/ml/settings') ? json({ enabled }) : undefined)]);
+    await refreshMLSwitch(true);
+  }
+
+  it('lists every browsing section, in the order a person meets them', async () => {
+    await mlSwitch(true);
     renderPage(<AppShell />);
 
     const sections = screen.getByRole('navigation', { name: 'Sections' });
@@ -100,8 +115,8 @@ describe('AppShell', () => {
     );
   });
 
-  it('keeps organizing and upkeep in a collapsible Manage group', () => {
-    mockApi();
+  it('keeps organizing and upkeep in a collapsible Manage group', async () => {
+    await mlSwitch(true);
     renderPage(<AppShell />);
 
     const toggle = screen.getByRole('button', { name: 'Manage' });
@@ -123,6 +138,18 @@ describe('AppShell', () => {
       'Machine learning',
       'Backups',
     ]);
+  });
+
+  it('hides People and Similar photos while machine learning is off', async () => {
+    await mlSwitch(false);
+    renderPage(<AppShell />);
+
+    const sections = screen.getByRole('navigation', { name: 'Sections' });
+    expect(within(sections).queryByRole('link', { name: 'People' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Manage' }));
+    const manage = screen.getByRole('navigation', { name: 'Manage' });
+    expect(within(manage).queryByRole('link', { name: 'Similar photos' })).not.toBeInTheDocument();
+    expect(within(manage).getByRole('link', { name: 'Machine learning' })).toBeInTheDocument();
   });
 
   it('marks the current section', async () => {

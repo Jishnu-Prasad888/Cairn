@@ -17,6 +17,9 @@ import { useSectionLink } from './sectionMemory';
 
 const MANAGE_KEY = 'cairn.nav.manage';
 
+/** Sections that need machine learning switched on. */
+const ML_ONLY = new Set(['/people', '/similar']);
+
 function readManageOpen(): boolean {
   try {
     return localStorage.getItem(MANAGE_KEY) === 'open';
@@ -42,9 +45,12 @@ function NavEntry({ item, onNavigate }: { item: NavItem; onNavigate?: (() => voi
 
 export function Sidebar({ open, onNavigate }: { open: boolean; onNavigate: () => void }) {
   const location = useLocation();
-  // People only exist while machine learning is on.
+  // People and similar photos only exist while machine learning is on. They
+  // stay hidden until the server confirms it is: an unknown answer (a slow or
+  // failed request) used to leave People showing with ML off.
   const mlOn = useMLSwitch();
-  const primary = PRIMARY_NAV.filter((item) => item.to !== '/people' || mlOn !== false);
+  const primary = PRIMARY_NAV.filter((item) => !ML_ONLY.has(item.to) || mlOn === true);
+  const manage = MANAGE_NAV.filter((item) => !ML_ONLY.has(item.to) || mlOn === true);
   const inManage = MANAGE_NAV.some((item) => location.pathname.startsWith(item.to));
   const [manageWanted, setManageWanted] = useState(readManageOpen);
   // Navigating into a page of the group opens it so the active entry is
@@ -102,7 +108,7 @@ export function Sidebar({ open, onNavigate }: { open: boolean; onNavigate: () =>
           <Icon name="chevron-down" size={16} className={manageOpen ? 'is-flipped' : undefined} />
         </button>
         <nav id="sidebar-manage" className="sidebar-nav" aria-label="Manage" hidden={!manageOpen}>
-          {MANAGE_NAV.map((item) => (
+          {manage.map((item) => (
             <NavEntry key={item.to} item={item} onNavigate={onNavigate} />
           ))}
         </nav>

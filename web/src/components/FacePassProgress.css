@@ -1,0 +1,50 @@
+.face-pass-progress {
+  display: grid;
+  gap: var(--space-2, 8px);
+  margin-block: var(--space-3, 12px);
+}
+
+.face-pass-track {
+  position: relative;
+  height: 6px;
+  border-radius: 3px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
+}
+
+.face-pass-bar {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  border-radius: 3px;
+  background: var(--color-primary);
+  transition: width 0.3s ease;
+}
+
+.face-pass-bar.indeterminate {
+  width: 30%;
+  animation: face-pass-slide 1.4s ease-in-out infinite;
+}
+
+@keyframes face-pass-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .face-pass-bar.indeterminate {
+    animation: none;
+    width: 100%;
+    opacity: 0.5;
+  }
+}
+
+.face-pass-note {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}

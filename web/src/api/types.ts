@@ -205,6 +205,9 @@ export interface MLStatus {
   running?: boolean;
   last_pass_at?: string;
   error?: string;
+  /** Photos finished / photos in the pass running now (0 when idle). */
+  progress_done?: number;
+  progress_total?: number;
 }
 
 export interface FaceStatus {
@@ -218,6 +221,9 @@ export interface FaceStatus {
   running?: boolean;
   /** Photos waiting for face detection. */
   pending?: number;
+  /** Photos finished / photos in the detection pass running now (0 when idle). */
+  progress_done?: number;
+  progress_total?: number;
 }
 
 export interface Person {
