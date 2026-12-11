@@ -21,7 +21,7 @@ CREATE TABLE IF NOT EXISTS faces (
 );
 
 CREATE INDEX IF NOT EXISTS faces_file_idx     ON faces (file_id);
-CREATE INDEX IF NOT EXISTS faces_provider_idx ON faces (provider);
+-- faces_provider_idx was dropped later (see librarydb.go): it misled the planner.
 
 CREATE TABLE IF NOT EXISTS people (
 	id            TEXT PRIMARY KEY,
