@@ -1,6 +1,7 @@
 package ml
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"  // register GIF decoder
@@ -8,6 +9,7 @@ import (
 	_ "image/png"  // register PNG decoder
 	"os"
 
+	"github.com/Jishnu-Prasad888/Cairn/internal/metadata"
 	"github.com/Jishnu-Prasad888/Cairn/internal/safeimage"
 	"golang.org/x/image/draw"
 )
@@ -55,14 +57,37 @@ func (AverageHashProvider) Signature(img image.Image) (uint64, error) {
 
 // OpenImage opens and decodes an image file, reporting a descriptive error on
 // decode failure. The caller is responsible for closing the file.
+// OversizedDecodeDim is the longest side oversized photos are decoded at.
+const OversizedDecodeDim = 4096
+
+// OpenImage decodes the photo at path the way machine learning sees it, so a
+// face's box can be cropped from it (see openImage).
+func OpenImage(path string) (image.Image, error) { return openImage(path) }
+
 func openImage(path string) (image.Image, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("open image: %w", err)
 	}
 	img, _, err := safeimage.Decode(f)
+	if errors.Is(err, safeimage.ErrTooLarge) {
+		// Too large to decode whole (a panorama, a 100-megapixel photo):
+		// decode it scaled down instead. Every caller (signatures, face
+		// boxes and their crops) goes through here, so they agree on scale.
+		_ = f.Close()
+		img, err = metadata.DecodeOversized(path, OversizedDecodeDim)
+		if err != nil {
+			return nil, fmt.Errorf("decode image: %w", err)
+		}
+		return img, nil
+	}
 	if err != nil {
 		_ = f.Close()
+		// Go's decoders are strict; ffmpeg reads many photos they reject
+		// (a JPEG damaged near its end, for example).
+		if fimg, ferr := metadata.DecodeOversized(path, OversizedDecodeDim); ferr == nil {
+			return fimg, nil
+		}
 		return nil, fmt.Errorf("decode image: %w", err)
 	}
 	if err := f.Close(); err != nil {

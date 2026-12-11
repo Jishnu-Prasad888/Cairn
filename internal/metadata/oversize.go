@@ -75,3 +75,11 @@ func decodeOversized(path string, maxDim int) (image.Image, error) {
 	)
 	return ffmpegFrame(context.Background(), bin, args)
 }
+
+// DecodeOversized decodes a photo too large for the in-process decoder (see
+// safeimage) scaled to fit within maxDim×maxDim, with ffmpeg. Machine learning
+// uses it so panoramas and 100-megapixel photos are analysed instead of
+// failing on every pass.
+func DecodeOversized(path string, maxDim int) (image.Image, error) {
+	return decodeOversized(path, maxDim)
+}

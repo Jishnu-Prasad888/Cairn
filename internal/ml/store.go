@@ -113,7 +113,12 @@ func (s *Store) IDsWithoutSignature(ctx context.Context, provider string, versio
 		      SELECT 1 FROM ml_signatures m
 		      WHERE m.file_id = f.id AND m.provider = ? AND m.version = ?
 		  )
-		  AND NOT `+skippedSQL("f.rel_path"), provider, version)
+		  AND NOT EXISTS (
+		      SELECT 1 FROM ml_unreadable u
+		      WHERE u.file_id = f.id AND u.provider = ? AND u.version = ?
+		        AND u.mod_time = f.mod_time
+		  )
+		  AND NOT `+skippedSQL("f.rel_path"), provider, version, provider, version)
 	if err != nil {
 		return nil, fmt.Errorf("list files without signature: %w", err)
 	}
@@ -340,5 +345,18 @@ func parseTime(s string, out *time.Time) error {
 		return fmt.Errorf("parse time %q: %w", s, err)
 	}
 	*out = t
+	return nil
+}
+
+// MarkUnreadable records that the photo could not be decoded by this provider
+// version, so passes skip it until the file changes.
+func (s *Store) MarkUnreadable(ctx context.Context, fileID, provider string, version int) error {
+	_, err := s.db.ExecContext(ctx, `
+		INSERT OR REPLACE INTO ml_unreadable (file_id, provider, version, mod_time, failed_at)
+		SELECT id, ?, ?, mod_time, ? FROM indexed_files WHERE id = ?`,
+		provider, version, rfc3339(time.Now()), fileID)
+	if err != nil {
+		return fmt.Errorf("mark unreadable: %w", err)
+	}
 	return nil
 }

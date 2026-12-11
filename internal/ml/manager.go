@@ -3,6 +3,7 @@ package ml
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"log/slog"
 	"path/filepath"
 	"sort"
@@ -103,9 +104,14 @@ func (m *Manager) Pending(ctx context.Context, root string) (int, error) {
 // concurrency. Results are written per-file so a cancelled pass still makes
 // progress and is fully resumable. Pass is safe to call concurrently with pass
 // work from other goroutines. Returns the number of files processed.
-func (m *Manager) Pass(ctx context.Context, libraryID, root string) (int, error) {
+func (m *Manager) Pass(ctx context.Context, libraryID, root string) (processedOut int, errOut error) {
 	ctx, stop := m.stop.bind(ctx)
 	defer stop()
+	defer func() {
+		if errOut != nil && ctx.Err() != nil {
+			errOut = ErrDisabled // switched off mid-query: a quiet stop
+		}
+	}()
 	if !m.Enabled() {
 		return 0, ErrDisabled
 	}
@@ -175,6 +181,13 @@ func (m *Manager) Pass(ctx context.Context, libraryID, root string) (int, error)
 					if errors.As(err, &skip) {
 						// A file that cannot be read or decoded must not stop
 						// the pass (or leave the feeder blocked with no worker).
+						// A damaged one is remembered so the next pass does not
+						// try it again; a missing one may come back.
+						if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+							if merr := store.MarkUnreadable(ctx, uf.FileID, m.provider.Name(), m.provider.Version()); merr != nil {
+								m.logger.Warn("ml: remember unreadable photo", "file_id", uf.FileID, "error", merr)
+							}
+						}
 						continue
 					}
 					mu.Lock()
@@ -309,9 +322,8 @@ func (m *Manager) Status(ctx context.Context, libraryID, root string) (*Status, 
 	if !lastPassAt.IsZero() {
 		st.LastPassAt = &lastPassAt
 	}
-	if !st.Enabled {
-		return st, nil
-	}
+	// Counted even while ML is off: the signatures are kept, and showing 0
+	// made it look as though everything had been thrown away.
 	db, err := openLibraryDB(root)
 	if err != nil {
 		return nil, err

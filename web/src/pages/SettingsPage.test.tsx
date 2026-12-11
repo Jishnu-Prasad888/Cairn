@@ -104,6 +104,21 @@ describe('SettingsPage', () => {
     await waitFor(() => expect(document.documentElement.dataset.theme).toBeUndefined());
   });
 
+  it('offers the default Cairn palette among the colour themes', async () => {
+    setup();
+    await screen.findByRole('heading', { name: 'Settings' });
+
+    fireEvent.click(screen.getByRole('radio', { name: /Sage/ }));
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe('sage'));
+
+    // Back to the orange default from the swatches, without hunting for it.
+    expect(screen.getByTestId('theme-light')).toHaveTextContent('Cairn');
+    expect(screen.getByTestId('theme-dark')).toHaveTextContent('Cairn dark');
+    fireEvent.click(within(screen.getByTestId('theme-light')).getByRole('radio'));
+    await waitFor(() => expect(localStorage.getItem('cairn.theme')).toBe('light'));
+    expect(document.documentElement.dataset.theme).not.toBe('sage');
+  });
+
   it('defaults the Photos layout to masonry and remembers a switch to grid', async () => {
     setup();
     await screen.findByRole('heading', { name: 'Settings' });

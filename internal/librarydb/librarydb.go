@@ -709,6 +709,18 @@ CREATE TABLE IF NOT EXISTS ml_signatures (
 
 CREATE INDEX IF NOT EXISTS ml_signatures_provider_idx ON ml_signatures (provider);
 
+-- ml_unreadable records photos the similarity provider could not decode
+-- (damaged files), so every pass does not try them again and they do not stay
+-- "pending" forever. A row only counts while the file's mod_time is the one
+-- recorded: a replaced or repaired file is tried again.
+CREATE TABLE IF NOT EXISTS ml_unreadable (
+	file_id   TEXT PRIMARY KEY REFERENCES indexed_files(id) ON DELETE CASCADE,
+	provider  TEXT NOT NULL,
+	version   INTEGER NOT NULL,
+	mod_time  TEXT NOT NULL,
+	failed_at TEXT NOT NULL
+);
+
 -- faces stores per-image face observations produced by the local ML face
 -- capability (Phase 15). Derived, regenerable data with the same lifecycle as
 -- ml_signatures: purging never touches originals and a pass can rebuild it.
@@ -731,7 +743,11 @@ CREATE TABLE IF NOT EXISTS faces (
 );
 
 CREATE INDEX IF NOT EXISTS faces_file_idx     ON faces (file_id);
-CREATE INDEX IF NOT EXISTS faces_provider_idx ON faces (provider);
+-- faces_provider_idx is gone: every face shares one provider, yet SQLite
+-- preferred it over faces_file_idx when matching faces to a photo, turning
+-- "faces of this photo" into a scan of every face (minutes per query on a
+-- large library, and uninterruptible once running).
+DROP INDEX IF EXISTS faces_provider_idx;
 
 -- people are user-curated groupings of faces. Names live here and survive a
 -- face purge; the cover references become NULL when their faces are removed.

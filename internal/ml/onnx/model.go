@@ -276,7 +276,7 @@ func parallel(n int, fn func(i int)) {
 }
 
 func conv(x, w, bias *Tensor, n *nodeProto) *Tensor {
-	N, C, H, W := x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3]
+	C, H, W := x.Shape[1], x.Shape[2], x.Shape[3]
 	M, cg, kh, kw := w.Shape[0], w.Shape[1], w.Shape[2], w.Shape[3]
 	group := 1
 	if a := n.attrs["group"]; a != nil {
@@ -290,6 +290,132 @@ func conv(x, w, bias *Tensor, n *nodeProto) *Tensor {
 	}
 	oh := (H+pad[0]+pad[2]-dil[0]*(kh-1)-1)/st[0] + 1
 	ow := (W+pad[1]+pad[3]-dil[1]*(kw-1)-1)/st[1] + 1
+	if group == 1 {
+		return convGEMM(x, w, bias, oh, ow, st, pad, dil)
+	}
+	return convDirect(x, w, bias, group, oh, ow, st, pad, dil)
+}
+
+// convGEMM computes an ungrouped convolution as a matrix product. The input
+// is unfolded into one row per output pixel holding every value its kernel
+// window reads (im2col, transposed), so each output value is a dot product of
+// two contiguous rows: the window and the output channel's weights. Four
+// output channels and two pixels are computed together with their sums kept
+// in registers, so every value loaded is used several times and the output is
+// written once. The arithmetic is the same as convDirect's, several times
+// faster on small computers such as a Raspberry Pi, where face recognition
+// spent most of its time here.
+func convGEMM(x, w, bias *Tensor, oh, ow int, st, pad, dil []int) *Tensor {
+	N, C, H, W := x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3]
+	M, kh, kw := w.Shape[0], w.Shape[2], w.Shape[3]
+	K := C * kh * kw
+	P := oh * ow
+	out := newTensor(N, M, oh, ow)
+	cols := make([]float32, P*K) // row p: the K inputs of output pixel p
+	for b := 0; b < N; b++ {
+		in := x.Data[b*C*H*W : (b+1)*C*H*W]
+		parallel(oh, func(y int) {
+			for xx := 0; xx < ow; xx++ {
+				row := cols[(y*ow+xx)*K : (y*ow+xx+1)*K]
+				k := 0
+				for c := 0; c < C; c++ {
+					src := in[c*H*W : (c+1)*H*W]
+					for ky := 0; ky < kh; ky++ {
+						iy := y*st[0] - pad[0] + ky*dil[0]
+						for kx := 0; kx < kw; kx++ {
+							ix := xx*st[1] - pad[1] + kx*dil[1]
+							if iy >= 0 && iy < H && ix >= 0 && ix < W {
+								row[k] = src[iy*W+ix]
+							} else {
+								row[k] = 0
+							}
+							k++
+						}
+					}
+				}
+			}
+		})
+		dst := out.Data[b*M*P : (b+1)*M*P]
+		parallel((M+3)/4, func(t int) {
+			m0 := t * 4
+			if m0+4 > M {
+				for m := m0; m < M; m++ {
+					wm := w.Data[m*K : (m+1)*K]
+					for p := 0; p < P; p++ {
+						r := cols[p*K : (p+1)*K]
+						r = r[:len(wm)]
+						var acc float32
+						for k, v := range r {
+							acc += wm[k] * v
+						}
+						if bias != nil {
+							acc += bias.Data[m]
+						}
+						dst[m*P+p] = acc
+					}
+				}
+				return
+			}
+			w0 := w.Data[m0*K : (m0+1)*K]
+			w1 := w.Data[(m0+1)*K : (m0+2)*K]
+			w2 := w.Data[(m0+2)*K : (m0+3)*K]
+			w3 := w.Data[(m0+3)*K : (m0+4)*K]
+			var b0, b1, b2, b3 float32
+			if bias != nil {
+				b0, b1, b2, b3 = bias.Data[m0], bias.Data[m0+1], bias.Data[m0+2], bias.Data[m0+3]
+			}
+			p := 0
+			for ; p+1 < P; p += 2 {
+				ra := cols[p*K : (p+1)*K]
+				rb := cols[(p+1)*K : (p+2)*K]
+				ra = ra[:len(w0)]
+				rb = rb[:len(w0)]
+				w1 := w1[:len(w0)]
+				w2 := w2[:len(w0)]
+				w3 := w3[:len(w0)]
+				var a0, a1, a2, a3, c0, c1, c2, c3 float32
+				for k, va := range ra {
+					vb := rb[k]
+					x0, x1, x2, x3 := w0[k], w1[k], w2[k], w3[k]
+					a0 += x0 * va
+					a1 += x1 * va
+					a2 += x2 * va
+					a3 += x3 * va
+					c0 += x0 * vb
+					c1 += x1 * vb
+					c2 += x2 * vb
+					c3 += x3 * vb
+				}
+				dst[m0*P+p], dst[m0*P+p+1] = a0+b0, c0+b0
+				dst[(m0+1)*P+p], dst[(m0+1)*P+p+1] = a1+b1, c1+b1
+				dst[(m0+2)*P+p], dst[(m0+2)*P+p+1] = a2+b2, c2+b2
+				dst[(m0+3)*P+p], dst[(m0+3)*P+p+1] = a3+b3, c3+b3
+			}
+			for ; p < P; p++ {
+				r := cols[p*K : (p+1)*K]
+				r = r[:len(w0)]
+				var a0, a1, a2, a3 float32
+				for k, v := range r {
+					a0 += w0[k] * v
+					a1 += w1[k] * v
+					a2 += w2[k] * v
+					a3 += w3[k] * v
+				}
+				dst[m0*P+p] = a0 + b0
+				dst[(m0+1)*P+p] = a1 + b1
+				dst[(m0+2)*P+p] = a2 + b2
+				dst[(m0+3)*P+p] = a3 + b3
+			}
+		})
+	}
+	return out
+}
+
+// convDirect is the straightforward convolution, used for grouped
+// (depthwise) convolutions, where each output channel reads few inputs.
+func convDirect(x, w, bias *Tensor, group, oh, ow int, st, pad, dil []int) *Tensor {
+	N, C, H, W := x.Shape[0], x.Shape[1], x.Shape[2], x.Shape[3]
+	M, cg, kh, kw := w.Shape[0], w.Shape[1], w.Shape[2], w.Shape[3]
 	out := newTensor(N, M, oh, ow)
 	mg := M / group
 	for b := 0; b < N; b++ {

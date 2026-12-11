@@ -280,7 +280,9 @@
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
   gap: var(--space-2);
-  width: min(100%, 420px);
+  /* A definite width: the row's control column shrink-wraps its content, so
+     a percentage here collapsed the grid to a single column. */
+  width: min(420px, 60vw);
 }
 
 .theme-swatch {

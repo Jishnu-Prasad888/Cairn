@@ -76,7 +76,10 @@ func (s *FaceStore) FilesToScan(ctx context.Context, provider string, version in
 		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM faces fa
-		      WHERE fa.file_id = f.id AND fa.provider = ? AND fa.version = ?
+		      -- "+" keeps SQLite on faces_file_idx, whatever other indexes
+		      -- exist: through an index on provider (which every face shares)
+		      -- each unscanned photo scanned the whole faces table.
+		      WHERE fa.file_id = f.id AND +fa.provider = ? AND +fa.version = ?
 		  )
 		  AND NOT `+skippedSQL("f.rel_path")+`
 		ORDER BY f.id`, provider, version, provider, version)
@@ -162,7 +165,7 @@ func (s *FaceStore) DedupeFaces(ctx context.Context) (int, error) {
 			WHERE NOT EXISTS (SELECT 1 FROM person_faces p WHERE p.face_id = fa.id)
 			  AND EXISTS (
 				SELECT 1 FROM faces o
-				WHERE o.file_id = fa.file_id AND o.provider = fa.provider
+				WHERE o.file_id = fa.file_id AND +o.provider = fa.provider
 				  AND o.version = fa.version AND o.x = fa.x AND o.y = fa.y
 				  AND o.width = fa.width AND o.height = fa.height
 				  AND o.id <> fa.id
