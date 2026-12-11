@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { called, json, mockApi, originalFetch, renderPage } from '../test/harness';
+import { bodyOf, called, json, mockApi, originalFetch, renderPage } from '../test/harness';
 import PeoplePage from './PeoplePage';
 
 const status = {
@@ -39,6 +39,8 @@ interface Options {
   peopleList?: unknown;
   unassignedFaces?: unknown;
   versions?: unknown;
+  /** Make moving several faces to Mom fail. */
+  failBulkMove?: boolean;
 }
 
 function setup(options: Options = {}) {
@@ -99,6 +101,24 @@ function setup(options: Options = {}) {
     (url, init) =>
       /\/libraries\/lib1\/faces\/[fu]\d$/.test(url) && init?.method === 'DELETE'
         ? json({ deleted: true })
+        : undefined,
+    (url, init) =>
+      /\/libraries\/lib1\/faces\/delete$/.test(url) && init?.method === 'POST'
+        ? json({
+            deleted: (JSON.parse(String(init.body)) as { face_ids: string[] }).face_ids.length,
+          })
+        : undefined,
+    (url, init) =>
+      options.failBulkMove && /\/people\/p1\/faces$/.test(url) && init?.method === 'POST'
+        ? json({ error: { code: 'INTERNAL', message: 'Face operation failed.' } }, 500)
+        : undefined,
+    (url, init) =>
+      /\/people\/p[129]\/faces$/.test(url) && init?.method === 'POST'
+        ? json({ assigned: 1 })
+        : undefined,
+    (url, init) =>
+      /\/people\/p[129]\/faces\/remove$/.test(url) && init?.method === 'POST'
+        ? json({ unassigned: 1 })
         : undefined,
   ]);
   renderPage(<PeoplePage />);
@@ -162,7 +182,9 @@ describe('PeoplePage', () => {
 
     await waitFor(() => {
       expect(called(fetchMock, 'POST', '/api/v1/libraries/lib1/people')).toBe(true);
-      expect(called(fetchMock, 'POST', '/api/v1/libraries/lib1/people/p9/faces/u1')).toBe(true);
+      expect(bodyOf(fetchMock, 'POST', '/api/v1/libraries/lib1/people/p9/faces')).toEqual({
+        face_ids: ['u1'],
+      });
     });
     expect(await screen.findByText(/^Added Asha\./)).toBeInTheDocument();
   });
@@ -181,16 +203,19 @@ describe('PeoplePage', () => {
       expect(called(fetchMock, 'POST', '/api/v1/libraries/lib1/people/p2/faces/f1')).toBe(true);
     });
 
-    // The page re-reads after the move, so look the pickers up again.
-    const second = (
-      await within(await screen.findByTestId('person-faces-p1')).findAllByLabelText('Move to…')
-    )[1] as HTMLSelectElement;
+    // The moved face leaves the list at once; the other one is still there.
+    await waitFor(() => expect(screen.queryByTestId('face-tile-f1')).not.toBeInTheDocument());
+    const second = within(screen.getByTestId('face-tile-f2')).getByLabelText(
+      'Move to…',
+    ) as HTMLSelectElement;
     fireEvent.change(second, { target: { value: '__new__' } });
     const dialog = await screen.findByTestId('new-person-dialog');
     fireEvent.change(within(dialog).getByRole('textbox'), { target: { value: 'Asha' } });
     fireEvent.click(within(dialog).getByRole('button', { name: 'Add' }));
     await waitFor(() => {
-      expect(called(fetchMock, 'POST', '/api/v1/libraries/lib1/people/p9/faces/f2')).toBe(true);
+      expect(bodyOf(fetchMock, 'POST', '/api/v1/libraries/lib1/people/p9/faces')).toEqual({
+        face_ids: ['f2'],
+      });
     });
   });
 
@@ -364,6 +389,100 @@ describe('PeoplePage', () => {
     );
     await waitFor(() => {
       expect(called(fetchMock, 'DELETE', '/api/v1/libraries/lib1/faces/f1')).toBe(true);
+    });
+  });
+
+  const threeFaces = {
+    faces: ['u1', 'u2', 'u3'].map((id) => ({
+      id,
+      file_id: `file-${id}`,
+      x: 0,
+      y: 0,
+      width: 24,
+      height: 24,
+      confidence: 0.9,
+    })),
+  };
+
+  it('removes a deleted face at once and keeps the page on screen', async () => {
+    const fetchMock = setup({ unassignedFaces: threeFaces });
+    const pool = await screen.findByTestId('unassigned-faces');
+    const grid = screen.getByTestId('people-grid');
+    fireEvent.click(
+      within(screen.getByTestId('face-tile-u2')).getByRole('button', { name: 'Delete' }),
+    );
+    await waitFor(() => expect(screen.queryByTestId('face-tile-u2')).not.toBeInTheDocument());
+    expect(called(fetchMock, 'DELETE', '/api/v1/libraries/lib1/faces/u2')).toBe(true);
+    // No loading placeholders in between: the same grid and pool stay mounted.
+    expect(grid).toBeInTheDocument();
+    expect(pool).toBeInTheDocument();
+    expect(within(pool).getByTestId('face-tile-u1')).toBeInTheDocument();
+  });
+
+  it('selects every unplaced face and deletes them together after confirming', async () => {
+    const fetchMock = setup({ unassignedFaces: threeFaces });
+    const bar = await screen.findByTestId('unassigned-selection');
+    fireEvent.click(within(bar).getByRole('button', { name: 'Select all (3)' }));
+    expect(bar).toHaveTextContent('3 selected');
+
+    fireEvent.click(within(bar).getByTestId('unassigned-delete-selected'));
+    const dialog = await screen.findByTestId('delete-faces-dialog');
+    expect(dialog).toHaveTextContent('Delete 3 faces?');
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(screen.queryByTestId('unassigned-faces')).not.toBeInTheDocument());
+    expect(bodyOf(fetchMock, 'POST', '/api/v1/libraries/lib1/faces/delete')).toEqual({
+      face_ids: ['u1', 'u2', 'u3'],
+    });
+  });
+
+  it('moves the ticked faces to a person, and only those', async () => {
+    const fetchMock = setup({ unassignedFaces: threeFaces });
+    await screen.findByTestId('unassigned-faces');
+    fireEvent.click(within(screen.getByTestId('face-tile-u1')).getByRole('checkbox'));
+    fireEvent.click(within(screen.getByTestId('face-tile-u3')).getByRole('checkbox'));
+    const bar = screen.getByTestId('unassigned-selection');
+    expect(bar).toHaveTextContent('2 selected');
+
+    fireEvent.change(within(bar).getByRole('combobox', { name: 'Selected are…' }), {
+      target: { value: 'p1' },
+    });
+    await waitFor(() => expect(screen.queryByTestId('face-tile-u3')).not.toBeInTheDocument());
+    // One request carries both faces, so they move together or not at all.
+    expect(bodyOf(fetchMock, 'POST', '/api/v1/libraries/lib1/people/p1/faces')).toEqual({
+      face_ids: ['u1', 'u3'],
+    });
+    expect(screen.queryByTestId('face-tile-u1')).not.toBeInTheDocument();
+    expect(screen.getByTestId('face-tile-u2')).toBeInTheDocument();
+  });
+
+  it('keeps the faces and says so when moving several fails', async () => {
+    setup({ unassignedFaces: threeFaces, failBulkMove: true });
+    await screen.findByTestId('unassigned-faces');
+    fireEvent.click(within(screen.getByTestId('face-tile-u1')).getByRole('checkbox'));
+    fireEvent.click(within(screen.getByTestId('face-tile-u2')).getByRole('checkbox'));
+    const bar = screen.getByTestId('unassigned-selection');
+    fireEvent.change(within(bar).getByRole('combobox', { name: 'Selected are…' }), {
+      target: { value: 'p1' },
+    });
+    expect(await screen.findByText(/^Could not move 2 faces/)).toBeInTheDocument();
+    expect(screen.getByTestId('face-tile-u1')).toBeInTheDocument();
+    expect(screen.getByTestId('face-tile-u2')).toBeInTheDocument();
+    expect(bar).toHaveTextContent('2 selected');
+  });
+
+  it("takes several of a person's faces off them at once", async () => {
+    const fetchMock = setup();
+    await screen.findByTestId('person-p1');
+    await chooseFromPerson('p1', 'Mom', 'Manage faces');
+    const dialog = await screen.findByTestId('person-faces-p1');
+    const bar = await within(dialog).findByTestId('person-face-selection-p1');
+    fireEvent.click(within(bar).getByRole('button', { name: 'Select all (2)' }));
+    fireEvent.click(within(bar).getByRole('button', { name: 'Not Mom' }));
+    await waitFor(() => {
+      expect(bodyOf(fetchMock, 'POST', '/people/p1/faces/remove')).toEqual({
+        face_ids: ['f1', 'f2'],
+      });
     });
   });
 

@@ -489,6 +489,47 @@ export const deletePerson = (libraryId: string, personId: string, withFaces = fa
 export const deleteFace = (libraryId: string, faceId: string) =>
   apiDelete<{ deleted: boolean }>(`/libraries/${libraryId}/faces/${faceId}`);
 
+/** Most face ids one bulk request carries; larger selections go in parts. */
+const BULK_FACES = 2000;
+
+/** Delete many detected faces for good. Returns how many were removed. */
+export async function deleteFaces(libraryId: string, faceIds: readonly string[]): Promise<number> {
+  let deleted = 0;
+  for (let i = 0; i < faceIds.length; i += BULK_FACES) {
+    const resp = await apiPost<{ deleted: number }>(`/libraries/${libraryId}/faces/delete`, {
+      face_ids: faceIds.slice(i, i + BULK_FACES),
+    });
+    deleted += resp.deleted;
+  }
+  return deleted;
+}
+
+/** Place many faces on a person, in parts the server accepts. */
+export async function assignFaces(
+  libraryId: string,
+  personId: string,
+  faceIds: readonly string[],
+): Promise<void> {
+  for (let i = 0; i < faceIds.length; i += BULK_FACES) {
+    await apiPost(`/libraries/${libraryId}/people/${personId}/faces`, {
+      face_ids: faceIds.slice(i, i + BULK_FACES),
+    });
+  }
+}
+
+/** "Not this person" for many faces, in parts the server accepts. */
+export async function unassignFaces(
+  libraryId: string,
+  personId: string,
+  faceIds: readonly string[],
+): Promise<void> {
+  for (let i = 0; i < faceIds.length; i += BULK_FACES) {
+    await apiPost(`/libraries/${libraryId}/people/${personId}/faces/remove`, {
+      face_ids: faceIds.slice(i, i + BULK_FACES),
+    });
+  }
+}
+
 export const getFaceStatus = (libraryId: string) =>
   apiGet<FaceStatus>(`/libraries/${libraryId}/ml/faces`);
 

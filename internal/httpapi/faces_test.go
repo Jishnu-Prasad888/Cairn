@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,6 +158,7 @@ func TestFaceEndpointsRequireAdmin(t *testing.T) {
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/ml/faces/pass"},
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/ml/faces/cluster"},
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/ml/faces/purge"},
+		{http.MethodPost, "/api/v1/libraries/" + libID + "/faces/delete"},
 	} {
 		rec := fresh.roundTrip(t, req.method, req.path, "")
 		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
@@ -407,6 +409,60 @@ func TestFaceStatusPassClusterAndPurge(t *testing.T) {
 		t.Fatalf("delete person = %d body=%s", rec.Code, rec.Body.String())
 	}
 	waitForFaceStatus(t, client, libID, func(s ml.FaceStatus) bool { return s.People == 1 })
+
+	// Bulk move: two of Mom's faces go to a new person in one request, and
+	// come back off them the same way.
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/people", `{"name":"Twin"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create Twin = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var twin struct {
+		Person ml.Person `json:"person"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &twin); err != nil {
+		t.Fatal(err)
+	}
+	pair := `{"face_ids":["` + detail.Faces[1]["id"].(string) + `","` + detail.Faces[2]["id"].(string) + `"]}`
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/people/"+twin.Person.ID+"/faces", pair)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bulk assign = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = client.roundTrip(t, http.MethodGet, "/api/v1/libraries/"+libID+"/people/"+twin.Person.ID, "")
+	var twinDetail struct {
+		Faces []map[string]any `json:"faces"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &twinDetail); err != nil {
+		t.Fatal(err)
+	}
+	if len(twinDetail.Faces) != 2 {
+		t.Fatalf("Twin has %d faces after bulk assign, want 2", len(twinDetail.Faces))
+	}
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/people/"+twin.Person.ID+"/faces/remove", pair)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("bulk unassign = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/people/"+twin.Person.ID+"/faces", `{"face_ids":[]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("bulk assign with no ids = %d, want 400", rec.Code)
+	}
+	rec = client.roundTrip(t, http.MethodDelete, "/api/v1/libraries/"+libID+"/people/"+twin.Person.ID, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete Twin = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Bulk delete: an empty list is refused; one of Mom's faces goes for good.
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/faces/delete", `{"face_ids":[]}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("bulk delete with no ids = %d, want 400", rec.Code)
+	}
+	before := waitForFaceStatus(t, client, libID, func(ml.FaceStatus) bool { return true })
+	gone := detail.Faces[1]["id"].(string)
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/faces/delete",
+		`{"face_ids":["`+gone+`","no-such-face"]}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deleted":1`) {
+		t.Fatalf("bulk delete = %d body=%s; want 1 deleted", rec.Code, rec.Body.String())
+	}
+	waitForFaceStatus(t, client, libID, func(s ml.FaceStatus) bool { return s.Faces == before.Faces-1 })
 
 	// Purge removes all faces but keeps Mom.
 	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/ml/faces/purge", "")
