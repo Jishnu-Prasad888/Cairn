@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"os"
+	"runtime/debug"
+	"sync"
 
 	"github.com/Jishnu-Prasad888/Cairn/internal/ml/onnx"
 )
@@ -30,11 +33,62 @@ const embedDimension = 512
 // in separate files so each can be upgraded independently. Detection and
 // embedding are combined in this single provider so the FaceProvider interface
 // is satisfied by one object.
+//
+// The networks take several hundred megabytes once loaded, so they are held
+// only while machine learning runs: a provider made by
+// NewLazySCRFDEmbeddingFaceProvider loads them on first use, and Unload
+// releases them when ML is switched off.
 type SCRFDEmbeddingFaceProvider struct {
+	mu       sync.Mutex
 	detector *SCRFDDetector
 	model    *onnx.Model // ArcFace recognition model
 	path     string      // recognition model path (for diagnostics)
 	detPath  string      // detector model path (for diagnostics)
+}
+
+// NewLazySCRFDEmbeddingFaceProvider returns a provider for the two model files
+// without loading them; they are read and checked on first use (see Load).
+func NewLazySCRFDEmbeddingFaceProvider(detectorPath, recognizerPath string) (*SCRFDEmbeddingFaceProvider, error) {
+	for _, p := range []string{detectorPath, recognizerPath} {
+		if _, err := os.Stat(p); err != nil {
+			return nil, err
+		}
+	}
+	return &SCRFDEmbeddingFaceProvider{path: recognizerPath, detPath: detectorPath}, nil
+}
+
+// Load reads both models into memory if they are not loaded yet.
+func (p *SCRFDEmbeddingFaceProvider) Load() error {
+	_, _, err := p.nets()
+	return err
+}
+
+// Unload drops both models so their memory can be returned to the system.
+// Calls already running keep the networks they started with; the next call
+// loads them again.
+func (p *SCRFDEmbeddingFaceProvider) Unload() {
+	p.mu.Lock()
+	loaded := p.detector != nil || p.model != nil
+	p.detector, p.model = nil, nil
+	p.mu.Unlock()
+	if loaded {
+		go debug.FreeOSMemory()
+	}
+}
+
+// nets returns the loaded networks, loading them first when needed.
+func (p *SCRFDEmbeddingFaceProvider) nets() (*SCRFDDetector, *onnx.Model, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.detector != nil && p.model != nil {
+		return p.detector, p.model, nil
+	}
+	loaded, err := NewSCRFDEmbeddingFaceProvider(p.detPath, p.path)
+	if err != nil {
+		return nil, nil, err
+	}
+	p.detector, p.model = loaded.detector, loaded.model
+	return p.detector, p.model, nil
 }
 
 // NewSCRFDEmbeddingFaceProvider loads both the SCRFD detector and the ArcFace
@@ -90,7 +144,11 @@ func (p *SCRFDEmbeddingFaceProvider) Describe() string {
 
 // Detect runs SCRFD on img.
 func (p *SCRFDEmbeddingFaceProvider) Detect(img image.Image) ([]FaceBox, error) {
-	return p.detector.Detect(img)
+	det, _, err := p.nets()
+	if err != nil {
+		return nil, err
+	}
+	return det.Detect(img)
 }
 
 // Embed aligns the face on its 5 landmarks and runs the ArcFace network.
@@ -104,7 +162,11 @@ func (p *SCRFDEmbeddingFaceProvider) Embed(img image.Image, box FaceBox) ([]floa
 	if lms == ([5][2]float32{}) {
 		lms = defaultLandmarks(image.Rect(box.X, box.Y, box.X+box.Width, box.Y+box.Height))
 	}
-	out, err := p.model.Run(alignedTensorLM(img, lms))
+	_, model, err := p.nets()
+	if err != nil {
+		return nil, err
+	}
+	out, err := model.Run(alignedTensorLM(img, lms))
 	if err != nil {
 		return nil, err
 	}

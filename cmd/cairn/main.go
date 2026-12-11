@@ -157,13 +157,15 @@ func run() error {
 	recognizerInstalled := fileExists(recognizerPath)
 	switch {
 	case detectorInstalled && recognizerInstalled:
-		ep, err := ml.NewSCRFDEmbeddingFaceProvider(detectorPath, recognizerPath)
+		// The models are loaded on the first pass, not here: they take
+		// hundreds of megabytes and are not needed while ML is switched off.
+		ep, err := ml.NewLazySCRFDEmbeddingFaceProvider(detectorPath, recognizerPath)
 		if err != nil {
 			logger.Error("face recognition models unusable; face recognition disabled — "+
 				"re-download models from the ML settings page", "error", err)
 		} else {
 			faceProvider = ep
-			logger.Info("SCRFD + ArcFace face recognition loaded",
+			logger.Info("SCRFD + ArcFace face recognition installed (loaded when ML runs)",
 				"detector", detectorPath, "recognizer", recognizerPath)
 		}
 	case detectorInstalled && !recognizerInstalled:

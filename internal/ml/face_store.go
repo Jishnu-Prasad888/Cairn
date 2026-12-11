@@ -240,6 +240,21 @@ func (s *FaceStore) FacesUnassigned(ctx context.Context, crowdLimit int) ([]Face
 	return out, rows.Err()
 }
 
+// CountFacesUnassigned counts what FacesUnassigned would list, without
+// loading every face's descriptor just to count them.
+func (s *FaceStore) CountFacesUnassigned(ctx context.Context, crowdLimit int) (int, error) {
+	var n int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM faces fa
+		JOIN indexed_files f ON f.id = fa.file_id
+		WHERE NOT EXISTS (SELECT 1 FROM person_faces pf WHERE pf.face_id = fa.id)
+		  AND NOT `+crowdSQL, crowdLimit, crowdLimit).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count unassigned faces: %w", err)
+	}
+	return n, nil
+}
+
 // PersonMeans returns each person's mean (normalized) descriptor over all
 // their assigned faces. People with no faces are absent from the map.
 func (s *FaceStore) PersonMeans(ctx context.Context) (map[string][]float32, error) {

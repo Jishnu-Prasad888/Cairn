@@ -35,6 +35,11 @@ type Manager struct {
 	provider Provider
 	enabled  atomic.Bool
 	running  atomic.Int32 // passes currently running
+	// stop cancels running passes when ML is switched off.
+	stop *stopper
+	// progress reports the pass that is running, for progress bars.
+	progressDone  atomic.Int64
+	progressTotal atomic.Int64
 
 	mu         sync.Mutex // guards lastPassAt and lastErr
 	lastPassAt time.Time
@@ -53,7 +58,7 @@ func NewManager(logger *slog.Logger, cfg Config, provider Provider) *Manager {
 	if provider == nil {
 		provider = PerceptualHashProvider{}
 	}
-	m := &Manager{logger: logger, cfg: cfg, provider: provider}
+	m := &Manager{logger: logger, cfg: cfg, provider: provider, stop: newStopper()}
 	m.enabled.Store(cfg.Enabled)
 	return m
 }
@@ -61,8 +66,20 @@ func NewManager(logger *slog.Logger, cfg Config, provider Provider) *Manager {
 // Enabled reports whether ML is on.
 func (m *Manager) Enabled() bool { return m.enabled.Load() }
 
-// SetEnabled flips the master switch at runtime (see Runtime).
-func (m *Manager) SetEnabled(on bool) { m.enabled.Store(on) }
+// SetEnabled flips the master switch at runtime (see Runtime). Turning it off
+// cancels the passes that are running.
+func (m *Manager) SetEnabled(on bool) {
+	m.enabled.Store(on)
+	if !on {
+		m.stop.stopAll()
+	}
+}
+
+// Progress reports the running pass: photos finished and photos in the pass.
+// Both are 0 when no pass is running.
+func (m *Manager) Progress() (done, total int) {
+	return int(m.progressDone.Load()), int(m.progressTotal.Load())
+}
 
 // ProviderName returns the active provider identifier (one provider is compiled
 // in this phase; a registry follows when more exist).
@@ -87,6 +104,8 @@ func (m *Manager) Pending(ctx context.Context, root string) (int, error) {
 // progress and is fully resumable. Pass is safe to call concurrently with pass
 // work from other goroutines. Returns the number of files processed.
 func (m *Manager) Pass(ctx context.Context, libraryID, root string) (int, error) {
+	ctx, stop := m.stop.bind(ctx)
+	defer stop()
 	if !m.Enabled() {
 		return 0, ErrDisabled
 	}
@@ -117,6 +136,12 @@ func (m *Manager) Pass(ctx context.Context, libraryID, root string) (int, error)
 	defer m.running.Add(-1)
 
 	m.logger.Info("ml pass started", "library_id", libraryID, "files", len(files))
+	m.progressDone.Store(0)
+	m.progressTotal.Store(int64(len(files)))
+	defer func() {
+		m.progressDone.Store(0)
+		m.progressTotal.Store(0)
+	}()
 
 	workers := m.cfg.Workers
 	if workers > len(files) {
@@ -138,7 +163,12 @@ func (m *Manager) Pass(ctx context.Context, libraryID, root string) (int, error)
 		go func() {
 			defer wg.Done()
 			for uf := range jobs {
-				if err := m.signature(ctx, store, root, uf); err != nil {
+				err := m.signature(ctx, store, root, uf)
+				m.progressDone.Add(1)
+				if err != nil {
+					if ctx.Err() != nil {
+						continue // switched off: not a failure of this file
+					}
 					m.logger.Warn("ml signature failed",
 						"library_id", libraryID, "file_id", uf.FileID, "error", err)
 					var skip skipError
@@ -179,6 +209,11 @@ feed:
 	m.logger.Info("ml pass finished", "library_id", libraryID,
 		"processed", processed, "elapsed", elapsed.String())
 
+	if ctx.Err() != nil && (firstErr == nil || errors.Is(firstErr, context.Canceled)) {
+		// Switched off mid-pass: the rest is picked up by the next pass.
+		m.logger.Info("ml pass stopped", "library_id", libraryID, "processed", processed)
+		return processed, ErrDisabled
+	}
 	m.recordPassResult(firstErr)
 	if firstErr != nil {
 		return processed, firstErr
@@ -248,6 +283,10 @@ type Status struct {
 	LastPassAt *time.Time `json:"last_pass_at,omitempty"`
 	// Error is the error the last pass finished with, if any.
 	Error string `json:"error,omitempty"`
+	// ProgressDone and ProgressTotal describe the pass that is running:
+	// photos finished out of the photos in the pass (0 and 0 when idle).
+	ProgressDone  int `json:"progress_done"`
+	ProgressTotal int `json:"progress_total"`
 }
 
 // Status reports the ML similarity state for the library at root.
@@ -266,6 +305,7 @@ func (m *Manager) Status(ctx context.Context, libraryID, root string) (*Status, 
 		Running:         m.running.Load() > 0,
 		Error:           lastErr,
 	}
+	st.ProgressDone, st.ProgressTotal = m.Progress()
 	if !lastPassAt.IsZero() {
 		st.LastPassAt = &lastPassAt
 	}
