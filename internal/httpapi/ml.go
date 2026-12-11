@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/Jishnu-Prasad888/Cairn/internal/authz"
 	"github.com/Jishnu-Prasad888/Cairn/internal/library"
 	"github.com/Jishnu-Prasad888/Cairn/internal/media"
+	"github.com/Jishnu-Prasad888/Cairn/internal/ml"
 )
 
 // handleMLStatus — GET /api/v1/libraries/{id}/ml
@@ -60,7 +62,7 @@ func (s *Server) handleMLPass(w http.ResponseWriter, r *http.Request, u *auth.Us
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 		defer cancel()
-		if _, err := s.ml.Pass(ctx, lib.ID, lib.Root); err != nil {
+		if _, err := s.ml.Pass(ctx, lib.ID, lib.Root); err != nil && !errors.Is(err, ml.ErrDisabled) {
 			s.logger.Error("ml similarity pass", "library_id", lib.ID, "error", err)
 		}
 	}()
@@ -190,15 +192,34 @@ func (s *Server) handleSimilarityGroups(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	// Read every grouped file in a few batched queries: one query per photo
+	// took seconds on a library of thousands, longer on a spinning disk.
+	var ids []string
+	for _, cluster := range clusters {
+		ids = append(ids, cluster.FileIDs...)
+	}
+	byID := make(map[string]*media.File, len(ids))
+	const chunk = 500
+	for start := 0; start < len(ids); start += chunk {
+		part, err := svc.Store().GetByIDs(r.Context(), ids[start:min(start+chunk, len(ids))])
+		if err != nil {
+			s.logger.Error("ml similarity groups: read files", "library_id", lib.ID, "error", err)
+			writeError(w, s.logger, requestIDOrEmpty(r), http.StatusInternalServerError,
+				CodeInternal, "Failed to group similar files.")
+			return
+		}
+		for _, f := range part {
+			byID[f.ID] = f
+		}
+	}
+
 	groups := make([]similarityGroupResponse, 0, len(clusters))
 	for _, cluster := range clusters {
 		files := make([]*media.File, 0, len(cluster.FileIDs))
 		for _, id := range cluster.FileIDs {
-			f, err := svc.Store().GetByID(r.Context(), id)
-			if err != nil {
-				continue // removed since the signature was written
+			if f, ok := byID[id]; ok { // absent: removed since the signature was written
+				files = append(files, f)
 			}
-			files = append(files, f)
 		}
 		if len(files) < 2 {
 			continue

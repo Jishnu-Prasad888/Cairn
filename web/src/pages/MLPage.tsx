@@ -42,6 +42,7 @@ import {
   type MLRule,
 } from '../api/queries';
 import type { FaceStatus, MLStatus } from '../api/types';
+import { FacePassProgress } from '../components/FacePassProgress';
 import { ConfirmDialog } from '../components/Dialog';
 import LibraryPicker from '../components/LibraryPicker';
 import MLRulesDialog from '../components/MLRulesDialog';
@@ -693,12 +694,9 @@ export default function MLPage() {
                     />
                   </div>
                   {face.running ? (
-                    <p className="ml-note" role="status" data-testid="faces-working">
-                      Working — detecting and grouping faces now.
-                      {face.pending
-                        ? ` ${fmt(face.pending)} photo${face.pending === 1 ? '' : 's'} left.`
-                        : ''}
-                    </p>
+                    <div data-testid="faces-working">
+                      <FacePassProgress status={face} />
+                    </div>
                   ) : face.pending ? (
                     <p className="ml-note" data-testid="faces-waiting">
                       {fmt(face.pending)} photo{face.pending === 1 ? '' : 's'} waiting for

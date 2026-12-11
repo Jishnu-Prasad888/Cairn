@@ -40,6 +40,7 @@ import {
 } from '../api/queries';
 import type { FaceStatus, FaceSummary, Person } from '../api/types';
 import { ConfirmDialog, Dialog, PromptDialog } from '../components/Dialog';
+import { FacePassProgress } from '../components/FacePassProgress';
 import { forgetPeopleIndex } from '../components/PersonMentions';
 import {
   EmptyState,
@@ -154,6 +155,9 @@ interface PersonCardProps {
   onMoveToNew: (faceId: string) => void;
   onDeleteFace: (faceId: string) => void;
 }
+
+/** How many unplaced faces "Who is this?" shows at a time. */
+const FACES_PAGE = 60;
 
 /** Option value of the picker entry that starts a new person. */
 const NEW_PERSON = '__new__';
@@ -458,6 +462,31 @@ export default function PeoplePage() {
   // change): show it, and refresh once it is done.
   const runningOnLoad = data.data?.status.running === true;
   const working = busy ?? (runningOnLoad ? 'working' : null);
+
+  // A large library can hold thousands of unplaced faces; each one shown is a
+  // crop the server has to produce, so they are shown a page at a time.
+  const [facesShown, setFacesShown] = useState(FACES_PAGE);
+
+  // While a pass runs, read the status every second for the progress bar.
+  const [liveStatus, setLiveStatus] = useState<FaceStatus | null>(null);
+  useEffect(() => {
+    if (working === null || !libraryId) return;
+    let live = true;
+    const tick = () =>
+      getFaceStatus(libraryId).then(
+        (st) => {
+          if (live) setLiveStatus(st);
+        },
+        () => {},
+      );
+    void tick();
+    const interval = setInterval(tick, 1000);
+    return () => {
+      live = false;
+      clearInterval(interval);
+      setLiveStatus(null);
+    };
+  }, [working, libraryId]);
   useEffect(() => {
     if (!runningOnLoad || !libraryId) return;
     let live = true;
@@ -746,6 +775,7 @@ export default function PeoplePage() {
   const status = payload?.status ?? null;
   const enabled = Boolean(status?.enabled);
   const unassigned = payload?.unassigned ?? [];
+  const shownUnassigned = unassigned.slice(0, facesShown);
 
   return (
     <main className="page people-page">
@@ -753,6 +783,7 @@ export default function PeoplePage() {
       {gate.library.status === 'offline' && <LibraryOfflineNotice library={gate.library} />}
 
       {data.error && <ErrorState message={data.error} onRetry={data.reload} />}
+      {enabled && working !== null && <FacePassProgress status={liveStatus} />}
       {actionError && (
         <p className="error-text" role="alert">
           {actionError}
@@ -776,15 +807,18 @@ export default function PeoplePage() {
       )}
 
       {!data.loading && payload && !enabled && !payload.unsupported && (
-        <EmptyState title="People is turned off" testId="faces-disabled" icon="people">
+        <EmptyState title="Machine learning is turned off" testId="faces-disabled" icon="people">
           <p>
-            Cairn can group your photos by the people in them, but it's switched off on this server.
+            People needs machine learning, which is switched off on this server, so faces are not
+            being detected or grouped. The people already found are kept and come back when it is
+            turned on again.
           </p>
-          {user?.role === 'admin' && (
+          {user?.role === 'admin' ? (
             <p>
-              To turn it on, set <code>CAIRN_ML_ENABLED</code> and <code>CAIRN_ML_FACES</code> and
-              restart Cairn.
+              Turn it on in <Link to="/ml">Machine learning</Link>.
             </p>
+          ) : (
+            <p>Ask an administrator to turn on machine learning.</p>
           )}
         </EmptyState>
       )}
@@ -854,7 +888,7 @@ export default function PeoplePage() {
                 person.
               </p>
               <div className="face-grid" data-testid="unassigned-faces">
-                {unassigned.map((face) => (
+                {shownUnassigned.map((face) => (
                   <figure className="face-tile" key={face.id}>
                     <img src={faceImageUrl(gate.libraryId, face.id)} alt="" loading="lazy" />
                     <figcaption>
@@ -876,6 +910,22 @@ export default function PeoplePage() {
                   </figure>
                 ))}
               </div>
+              {unassigned.length > shownUnassigned.length && (
+                <div className="people-more">
+                  <span className="secondary-text">
+                    Showing {shownUnassigned.length.toLocaleString()} of{' '}
+                    {unassigned.length.toLocaleString()} faces
+                  </span>
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => setFacesShown((n) => n + FACES_PAGE)}
+                    data-testid="unassigned-more"
+                  >
+                    Show more
+                  </button>
+                </div>
+              )}
             </section>
           )}
         </>

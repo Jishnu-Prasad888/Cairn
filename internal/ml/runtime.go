@@ -364,7 +364,13 @@ func (r *Runtime) UsesFaceModel() bool { return r.faces.UsesEmbeddings() }
 // on, re-processes every online library with it.
 func (r *Runtime) ModelReady(p *SCRFDEmbeddingFaceProvider) {
 	r.faces.SetProvider(p)
+	// A newly installed model makes faces usable without a restart, but only
+	// while the switch is on.
+	r.faces.enabled.Store(r.sim.Enabled())
 	if r.Enabled() {
 		r.StartAll()
+	} else {
+		// Validated and installed; not kept in memory until ML is turned on.
+		p.Unload()
 	}
 }

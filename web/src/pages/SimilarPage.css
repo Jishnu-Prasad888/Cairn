@@ -183,3 +183,11 @@
     height: 88px;
   }
 }
+
+.similar-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-3, 12px);
+  margin-block: var(--space-4, 16px);
+}

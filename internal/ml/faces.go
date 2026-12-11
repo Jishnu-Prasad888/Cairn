@@ -68,6 +68,11 @@ type FaceManager struct {
 	// crowdLimit is how many faces a photo may hold before its faces are only
 	// matched to known people, never grouped into new ones (0: no limit).
 	crowdLimit atomic.Int64
+	// stop cancels running passes when the capability is switched off.
+	stop *stopper
+	// progress reports the detection pass that is running, for progress bars.
+	progressDone  atomic.Int64
+	progressTotal atomic.Int64
 }
 
 // MaxCrowdLimit bounds the crowd-limit setting.
@@ -123,7 +128,8 @@ func NewFaceManager(logger *slog.Logger, cfg FaceConfig, provider FaceProvider) 
 			cfg.Threshold = d.DefaultThreshold()
 		}
 	}
-	m := &FaceManager{logger: logger, cfg: cfg, provider: provider, defaultThreshold: DefaultFaceThreshold}
+	m := &FaceManager{logger: logger, cfg: cfg, provider: provider, defaultThreshold: DefaultFaceThreshold,
+		stop: newStopper()}
 	if d, ok := provider.(interface{ DefaultThreshold() float64 }); ok {
 		m.defaultThreshold = d.DefaultThreshold()
 	}
@@ -136,8 +142,25 @@ func NewFaceManager(logger *slog.Logger, cfg FaceConfig, provider FaceProvider) 
 // Enabled reports whether the face capability is on.
 func (m *FaceManager) Enabled() bool { return m.enabled.Load() }
 
-// SetEnabled flips the face capability at runtime (see Runtime).
-func (m *FaceManager) SetEnabled(on bool) { m.enabled.Store(on) }
+// SetEnabled flips the face capability at runtime (see Runtime). Turning it
+// off cancels the passes that are running and frees the models' memory; they
+// are loaded again on the next pass.
+func (m *FaceManager) SetEnabled(on bool) {
+	m.enabled.Store(on)
+	if on {
+		return
+	}
+	m.stop.stopAll()
+	if u, ok := m.prov().(interface{ Unload() }); ok {
+		u.Unload()
+	}
+}
+
+// Progress reports the running detection pass: photos finished and photos in
+// the pass. Both are 0 when no detection pass is running.
+func (m *FaceManager) Progress() (done, total int) {
+	return int(m.progressDone.Load()), int(m.progressTotal.Load())
+}
 
 // ProviderName returns the active face provider identifier.
 func (m *FaceManager) ProviderName() string {
@@ -172,6 +195,11 @@ type FaceStatus struct {
 	// how many must be waiting before the next run starts by itself.
 	Pending   int `json:"pending"`
 	BatchSize int `json:"batch_size"`
+	// ProgressDone and ProgressTotal describe the detection pass that is
+	// running: photos finished out of the photos in the pass (0 and 0 when
+	// none is running, or while faces are being grouped).
+	ProgressDone  int `json:"progress_done"`
+	ProgressTotal int `json:"progress_total"`
 }
 
 // Status reports the face state for the library at root.
@@ -188,6 +216,7 @@ func (m *FaceManager) Status(ctx context.Context, root string) (*FaceStatus, err
 		ProviderVersion: provVersion,
 		Running:         m.running.Load() > 0,
 	}
+	st.ProgressDone, st.ProgressTotal = m.Progress()
 	if !st.Enabled {
 		return st, nil
 	}
@@ -204,11 +233,9 @@ func (m *FaceManager) Status(ctx context.Context, root string) (*FaceStatus, err
 	if st.People, err = store.CountPeople(ctx); err != nil {
 		return nil, err
 	}
-	unassigned, err := store.FacesUnassigned(ctx, m.CrowdLimit())
-	if err != nil {
+	if st.Unassigned, err = store.CountFacesUnassigned(ctx, m.CrowdLimit()); err != nil {
 		return nil, err
 	}
-	st.Unassigned = len(unassigned)
 	if p := m.prov(); p != nil {
 		files, err := store.FilesToScan(ctx, p.Name(), p.Version())
 		if err != nil {
@@ -255,6 +282,24 @@ func (m *FaceManager) Pass(ctx context.Context, root string) (int, error) {
 	defer m.running.Add(-1)
 	m.passMu.Lock()
 	defer m.passMu.Unlock()
+	// Bound to the switch: turning ML off stops the pass between photos. The
+	// check after binding catches a switch-off while this pass was queued.
+	ctx, stop := m.stop.bind(ctx)
+	defer stop()
+	if !m.Enabled() {
+		return 0, ErrFacesDisabled
+	}
+	prov := m.prov()
+	if prov == nil {
+		return 0, ErrFacesDisabled
+	}
+	// Load the models now (they are not kept in memory while ML is off), so
+	// a broken model file fails the pass once instead of once per photo.
+	if l, ok := prov.(interface{ Load() error }); ok {
+		if err := l.Load(); err != nil {
+			return 0, err
+		}
+	}
 	db, err := openLibraryDB(root)
 	if err != nil {
 		return 0, err
@@ -262,7 +307,6 @@ func (m *FaceManager) Pass(ctx context.Context, root string) (int, error) {
 	defer func() { _ = db.Close() }()
 	store := NewFaceStore(db.DB())
 
-	prov := m.prov()
 	if err := m.dropSkipped(ctx, store); err != nil {
 		return 0, err
 	}
@@ -290,6 +334,12 @@ func (m *FaceManager) Pass(ctx context.Context, root string) (int, error) {
 	if workers > len(files) {
 		workers = len(files)
 	}
+	m.progressDone.Store(0)
+	m.progressTotal.Store(int64(len(files)))
+	defer func() {
+		m.progressDone.Store(0)
+		m.progressTotal.Store(0)
+	}()
 	// A storage failure stops the pass; a photo that cannot be read or
 	// analysed is only skipped, so one bad file never stalls the library.
 	ctx, cancel := context.WithCancel(ctx)
@@ -306,7 +356,9 @@ func (m *FaceManager) Pass(ctx context.Context, root string) (int, error) {
 		go func() {
 			defer wg.Done()
 			for uf := range jobs {
-				if err := m.scanFile(ctx, store, root, uf); err != nil {
+				err := m.scanFile(ctx, store, prov, root, uf)
+				m.progressDone.Add(1)
+				if err != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -331,6 +383,12 @@ feed:
 	}
 	close(jobs)
 	wg.Wait()
+	if ctx.Err() != nil && (firstErr == nil || errors.Is(firstErr, context.Canceled)) {
+		// Switched off (or shut down) mid-pass: the photos not reached yet are
+		// picked up by the next pass.
+		m.logger.Info("face detection pass stopped", "scanned", scanned, "of", len(files))
+		return scanned, ErrFacesDisabled
+	}
 	return scanned, firstErr
 }
 
@@ -339,11 +397,10 @@ feed:
 // on every pass. Only storage errors are returned: a photo that cannot be
 // decoded is recorded as scanned (it would fail the same way next time), and
 // a detector failure is logged and retried on a later pass.
-func (m *FaceManager) scanFile(ctx context.Context, store *FaceStore, root string, uf UnsignedFaceFile) error {
+func (m *FaceManager) scanFile(ctx context.Context, store *FaceStore, prov FaceProvider, root string, uf UnsignedFaceFile) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	prov := m.prov()
 	abs := filepath.Join(root, filepath.FromSlash(uf.RelPath))
 	img, err := openImage(abs)
 	if err != nil {
@@ -384,7 +441,17 @@ func (m *FaceManager) scanFile(ctx context.Context, store *FaceStore, root strin
 			Descriptor: desc,
 		})
 	}
-	return store.RecordFaceScan(ctx, uf.FileID, prov.Name(), prov.Version(), faces)
+	if err := store.RecordFaceScan(ctx, uf.FileID, prov.Name(), prov.Version(), faces); err != nil {
+		return err
+	}
+	// The photo is decoded now; cache the crops the People page will show so
+	// they never have to read the original again.
+	for _, f := range faces {
+		if _, err := WriteFaceCrop(root, f.ID, img, f.Box); err != nil {
+			m.logger.Warn("face scan: cache crop", "path", uf.RelPath, "error", err)
+		}
+	}
+	return nil
 }
 
 // dropSkipped discards the faces of photos a rule now skips.
@@ -422,6 +489,11 @@ func (m *FaceManager) ClusterPass(ctx context.Context, root string) (*FaceCluste
 	defer m.running.Add(-1)
 	m.passMu.Lock()
 	defer m.passMu.Unlock()
+	ctx, stop := m.stop.bind(ctx)
+	defer stop()
+	if !m.Enabled() {
+		return nil, ErrFacesDisabled
+	}
 	db, err := openLibraryDB(root)
 	if err != nil {
 		return nil, err
@@ -757,11 +829,8 @@ func (m *FaceManager) SetProvider(p FaceProvider) {
 	if !m.customThreshold.Load() {
 		m.threshold.Store(math.Float64bits(m.defaultThreshold))
 	}
-	// A newly installed model should make the face capability usable without
-	// requiring a server restart.
-	if m.cfg.Enabled {
-		m.enabled.Store(true)
-	}
+	// Whether faces run is the administrator's switch (Runtime.ModelReady
+	// applies it); the CAIRN_ML_ENABLED default must not override it here.
 }
 
 // maxExemplars bounds how many faces of one person are compared against.

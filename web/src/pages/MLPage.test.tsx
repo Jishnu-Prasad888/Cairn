@@ -89,13 +89,15 @@ describe('MLPage', () => {
     setup([
       (url) =>
         url.endsWith('/api/v1/libraries/lib1/ml/faces')
-          ? json({ ...faceStatus, running: true, pending: 4 })
+          ? json({ ...faceStatus, running: true, pending: 4, progress_done: 6, progress_total: 10 })
           : undefined,
     ]);
 
     expect(await screen.findByTestId('faces-running')).toHaveTextContent('Working…');
     expect(screen.queryByTestId('faces-enabled')).not.toBeInTheDocument();
-    expect(screen.getByTestId('faces-working')).toHaveTextContent('4 photos left');
+    expect(screen.getByTestId('faces-working')).toHaveTextContent(
+      'Looking for faces — 6 of 10 photos (60%)',
+    );
     const detect = screen.getByTestId('run-face-pass');
     expect(detect).toBeDisabled();
     expect(detect).toHaveTextContent('Running…');

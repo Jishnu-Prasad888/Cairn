@@ -72,6 +72,9 @@ function bestToKeep(files: FileSummary[]): string {
 
 const EMPTY_GROUPS: SimilarityGroup[] = [];
 
+/** How many groups the page shows at a time. */
+const GROUPS_PAGE = 48;
+
 const STACK_OFFSETS = [
   { x: 0, y: 0, r: 0 },
   { x: 7, y: -5, r: -6 },
@@ -320,6 +323,10 @@ function Similar({
   const groups = useMemo(() => (phase?.kind === 'ready' ? phase.groups : EMPTY_GROUPS), [phase]);
   const openGroup = openGroupIndex !== null ? (groups[openGroupIndex] ?? null) : null;
 
+  // Thousands of groups would mean thousands of thumbnails at once: show them
+  // a page at a time.
+  const [groupsShown, setGroupsShown] = useState(GROUPS_PAGE);
+
   const totalRedundant = useMemo(
     () => groups.reduce((sum, g) => sum + (g.files.length - 1), 0),
     [groups],
@@ -384,7 +391,7 @@ function Similar({
             {totalRedundant} {totalRedundant === 1 ? 'copy' : 'copies'} could be trimmed
           </p>
           <div className="similar-groups">
-            {groups.map((group, i) => (
+            {groups.slice(0, groupsShown).map((group, i) => (
               <GroupStack
                 key={group.files.map((f) => f.id).join(',')}
                 group={group}
@@ -392,6 +399,21 @@ function Similar({
               />
             ))}
           </div>
+          {groups.length > groupsShown && (
+            <div className="similar-more">
+              <span className="muted">
+                Showing {groupsShown.toLocaleString()} of {groups.length.toLocaleString()} groups
+              </span>
+              <button
+                type="button"
+                className="button"
+                onClick={() => setGroupsShown((n) => n + GROUPS_PAGE)}
+                data-testid="similar-more"
+              >
+                Show more
+              </button>
+            </div>
+          )}
         </>
       )}
 

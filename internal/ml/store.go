@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/bits"
 	"time"
 )
 
@@ -326,14 +327,10 @@ func topN(in []candidate, limit int) []SimilarHit {
 	return out
 }
 
-func popcount(x uint64) int {
-	n := 0
-	for x != 0 {
-		x &= x - 1
-		n++
-	}
-	return n
-}
+// popcount is the number of set bits: the hardware instruction, which keeps
+// grouping a library of tens of thousands of photos (hundreds of millions of
+// comparisons) quick.
+func popcount(x uint64) int { return bits.OnesCount64(x) }
 
 func rfc3339(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 

@@ -65,6 +65,11 @@ export async function updateMLSwitch(enabled: boolean): Promise<void> {
 export function useMLSwitch(): boolean | null {
   useEffect(() => {
     void refreshMLSwitch();
+    // Another administrator (or another tab) may flip the switch: read it
+    // again whenever the window comes back into focus.
+    const onFocus = () => void refreshMLSwitch(true);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
   }, []);
   return useSyncExternalStore(subscribe, () => value);
 }
