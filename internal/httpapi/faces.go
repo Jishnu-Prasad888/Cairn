@@ -18,7 +18,6 @@ import (
 	"github.com/Jishnu-Prasad888/Cairn/internal/librarydb"
 	"github.com/Jishnu-Prasad888/Cairn/internal/media"
 	"github.com/Jishnu-Prasad888/Cairn/internal/ml"
-	"github.com/Jishnu-Prasad888/Cairn/internal/safeimage"
 )
 
 // facesLib resolves the library and requires the face capability to be on.
@@ -448,18 +447,13 @@ func (s *Server) handleFaceImage(w http.ResponseWriter, r *http.Request, u *auth
 		return
 	}
 
-	src, err := os.Open(filepath.Join(lib.Root, filepath.FromSlash(f.RelPath)))
+	// Decoded the way the face pass saw it, so the box lines up (oversized
+	// photos are scaled down there).
+	img, err := ml.OpenImage(filepath.Join(lib.Root, filepath.FromSlash(f.RelPath)))
 	if err != nil {
 		s.logger.Info("open face source", "library_id", lib.ID, "file", f.RelPath, "error", err)
 		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusNotFound,
 			CodeNotFound, "Source image for this face is unavailable.")
-		return
-	}
-	defer func() { _ = src.Close() }()
-	img, _, err := safeimage.Decode(src)
-	if err != nil {
-		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusNotFound,
-			CodeNotFound, "Source image for this face is not decodable.")
 		return
 	}
 	data, err := ml.WriteFaceCrop(lib.Root, face.ID, img, face.Box)
