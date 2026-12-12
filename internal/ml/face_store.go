@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -123,6 +124,10 @@ func (s *FaceStore) InsertFace(ctx context.Context, f FaceRecord) error {
 // scanned by provider/version, atomically: a file is either fully recorded or
 // not at all, so an interrupted pass never leaves half of a photo's faces.
 func (s *FaceStore) RecordFaceScan(ctx context.Context, fileID, provider string, version int, faces []FaceRecord) error {
+	return retryBusy(ctx, func() error { return s.recordFaceScanOnce(ctx, fileID, provider, version, faces) })
+}
+
+func (s *FaceStore) recordFaceScanOnce(ctx context.Context, fileID, provider string, version int, faces []FaceRecord) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("record face scan begin: %w", err)
@@ -466,6 +471,10 @@ func (s *FaceStore) Merge(ctx context.Context, keepID, sourceID string) error {
 // same", so those faces become "manual": trusted evidence that later grouping
 // compares new faces against, and that automatic passes never undo.
 func (s *FaceStore) MergeAs(ctx context.Context, keepID, sourceID, by string) error {
+	return retryBusy(ctx, func() error { return s.mergeAsOnce(ctx, keepID, sourceID, by) })
+}
+
+func (s *FaceStore) mergeAsOnce(ctx context.Context, keepID, sourceID, by string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("merge begin: %w", err)
@@ -553,33 +562,64 @@ func (s *FaceStore) MergeAs(ctx context.Context, keepID, sourceID, by string) er
 // 'manual'). Covers of both people are kept pointing at one of their own
 // faces, and an automatic "Person N" left with no faces is removed.
 func (s *FaceStore) AssignPerson(ctx context.Context, personID, faceID, assignedBy string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("assign begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
+	return s.AssignFaces(ctx, personID, []string{faceID}, assignedBy)
+}
 
+// AssignFaces assigns several faces to a person in one transaction, as
+// AssignPerson does for one: all of them move, or none do.
+func (s *FaceStore) AssignFaces(ctx context.Context, personID string, faceIDs []string, assignedBy string) error {
+	return retryBusy(ctx, func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("assign begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		touched := map[string]bool{personID: true}
+		for _, faceID := range faceIDs {
+			previous, err := assignTx(ctx, tx, personID, faceID, assignedBy)
+			if err != nil {
+				return err
+			}
+			for _, id := range previous {
+				touched[id] = true
+			}
+		}
+		ids := make([]string, 0, len(touched))
+		for id := range touched {
+			ids = append(ids, id)
+		}
+		sort.Strings(ids)
+		if err := tidyPeopleTx(ctx, tx, ids...); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// assignTx puts one face on personID inside tx, returning the people it was
+// taken from.
+func assignTx(ctx context.Context, tx *sql.Tx, personID, faceID, assignedBy string) ([]string, error) {
 	var previous []string
 	rows, err := tx.QueryContext(ctx,
 		`SELECT person_id FROM person_faces WHERE face_id = ? AND person_id <> ?`, faceID, personID)
 	if err != nil {
-		return fmt.Errorf("assign lookup: %w", err)
+		return nil, fmt.Errorf("assign lookup: %w", err)
 	}
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			return fmt.Errorf("assign lookup: %w", err)
+			return nil, fmt.Errorf("assign lookup: %w", err)
 		}
 		previous = append(previous, id)
 	}
 	if err := rows.Close(); err != nil {
-		return fmt.Errorf("assign lookup: %w", err)
+		return nil, fmt.Errorf("assign lookup: %w", err)
 	}
 	if len(previous) > 0 {
 		if _, err := tx.ExecContext(ctx,
 			`DELETE FROM person_faces WHERE face_id = ? AND person_id <> ?`, faceID, personID); err != nil {
-			return fmt.Errorf("assign unlink: %w", err)
+			return nil, fmt.Errorf("assign unlink: %w", err)
 		}
 		// Moved a face from another person: that is a human decision, and it
 		// must survive regrouping.
@@ -590,49 +630,93 @@ func (s *FaceStore) AssignPerson(ctx context.Context, personID, faceID, assigned
 		VALUES (?, ?, ?, ?)
 		ON CONFLICT(person_id, face_id) DO UPDATE SET assigned_by = excluded.assigned_by`,
 		personID, faceID, assignedBy, rfc3339(time.Now().UTC())); err != nil {
-		return fmt.Errorf("assign insert: %w", err)
+		return nil, fmt.Errorf("assign insert: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM face_holds WHERE face_id = ?`, faceID); err != nil {
-		return fmt.Errorf("release face: %w", err)
+		return nil, fmt.Errorf("release face: %w", err)
 	}
-	if err := tidyPeopleTx(ctx, tx, append(previous, personID)...); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return previous, nil
 }
 
 // UnassignPerson removes a face from a person (it becomes cluster-eligible).
 func (s *FaceStore) UnassignPerson(ctx context.Context, personID, faceID string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("unassign begin: %w", err)
+	return s.UnassignFaces(ctx, personID, []string{faceID}, true)
+}
+
+// UnassignFaces takes several faces off a person in one transaction and holds
+// them back from automatic grouping ("not this person"). With strict, a face
+// that is not on the person is an error (ErrPersonNotFound); otherwise it is
+// skipped.
+func (s *FaceStore) UnassignFaces(ctx context.Context, personID string, faceIDs []string, strict bool) error {
+	return retryBusy(ctx, func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("unassign begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, faceID := range faceIDs {
+			res, err := tx.ExecContext(ctx,
+				`DELETE FROM person_faces WHERE person_id = ? AND face_id = ?`, personID, faceID)
+			if err != nil {
+				return fmt.Errorf("unassign face: %w", err)
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				if strict {
+					return ErrPersonNotFound
+				}
+				continue
+			}
+			// "Not this person" is a decision: keep automatic grouping from
+			// putting the face straight back.
+			if _, err := tx.ExecContext(ctx, `
+				INSERT INTO face_holds (face_id, created_at) VALUES (?, ?)
+				ON CONFLICT(face_id) DO NOTHING`, faceID, rfc3339(time.Now().UTC())); err != nil {
+				return fmt.Errorf("hold face: %w", err)
+			}
+		}
+		if err := tidyPeopleTx(ctx, tx, personID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+// retryBusy runs a write transaction again when SQLite reports the database
+// locked. A transaction that reads before it writes cannot wait for the lock
+// (busy_timeout does not apply when another connection wrote since its read
+// began), so a hand edit made while a background pass is writing would
+// otherwise fail outright.
+func retryBusy(ctx context.Context, fn func() error) error {
+	delay := 20 * time.Millisecond
+	for attempt := 0; ; attempt++ {
+		err := fn()
+		if err == nil || attempt >= 12 || !isBusy(err) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+		if delay < 500*time.Millisecond {
+			delay *= 2
+		}
 	}
-	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx,
-		`DELETE FROM person_faces WHERE person_id = ? AND face_id = ?`, personID, faceID)
-	if err != nil {
-		return fmt.Errorf("unassign face: %w", err)
-	}
-	if err := ensureAffected(res, "assignment"); err != nil {
-		return err
-	}
-	// "Not this person" is a decision: keep automatic grouping from putting
-	// the face straight back.
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO face_holds (face_id, created_at) VALUES (?, ?)
-		ON CONFLICT(face_id) DO NOTHING`, faceID, rfc3339(time.Now().UTC())); err != nil {
-		return fmt.Errorf("hold face: %w", err)
-	}
-	if err := tidyPeopleTx(ctx, tx, personID); err != nil {
-		return err
-	}
-	return tx.Commit()
+}
+
+func isBusy(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
 }
 
 // DeleteFace removes one face for good (a false detection, or someone the
 // user does not want kept). Its photo stays recorded as scanned, so the face
 // is not detected again; the person it belonged to keeps a valid cover.
 func (s *FaceStore) DeleteFace(ctx context.Context, faceID string) error {
+	return retryBusy(ctx, func() error { return s.deleteFace(ctx, faceID) })
+}
+
+func (s *FaceStore) deleteFace(ctx context.Context, faceID string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("delete face begin: %w", err)
@@ -669,10 +753,82 @@ func (s *FaceStore) DeleteFace(ctx context.Context, faceID string) error {
 	return tx.Commit()
 }
 
+// DeleteFaces removes many faces at once, like DeleteFace for each: none of
+// them is detected again. IDs that do not exist are skipped. Returns how many
+// were removed.
+func (s *FaceStore) DeleteFaces(ctx context.Context, faceIDs []string) (int, error) {
+	var n int
+	err := retryBusy(ctx, func() error {
+		var err error
+		n, err = s.deleteFaces(ctx, faceIDs)
+		return err
+	})
+	return n, err
+}
+
+func (s *FaceStore) deleteFaces(ctx context.Context, faceIDs []string) (int, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("delete faces begin: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	owners := map[string]bool{}
+	removed := 0
+	const chunk = 500
+	for start := 0; start < len(faceIDs); start += chunk {
+		ids := faceIDs[start:min(start+chunk, len(faceIDs))]
+		args := make([]any, len(ids))
+		for i, id := range ids {
+			args[i] = id
+		}
+		in := "?" + strings.Repeat(",?", len(ids)-1)
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT person_id FROM person_faces WHERE face_id IN (`+in+`)`, args...)
+		if err != nil {
+			return 0, fmt.Errorf("delete faces lookup: %w", err)
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				_ = rows.Close()
+				return 0, fmt.Errorf("delete faces lookup: %w", err)
+			}
+			owners[id] = true
+		}
+		if err := rows.Close(); err != nil {
+			return 0, fmt.Errorf("delete faces lookup: %w", err)
+		}
+		res, err := tx.ExecContext(ctx, `DELETE FROM faces WHERE id IN (`+in+`)`, args...)
+		if err != nil {
+			return 0, fmt.Errorf("delete faces: %w", err)
+		}
+		n, _ := res.RowsAffected()
+		removed += int(n)
+	}
+	ids := make([]string, 0, len(owners))
+	for id := range owners {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if err := tidyPeopleTx(ctx, tx, ids...); err != nil {
+		return 0, err
+	}
+	return removed, tx.Commit()
+}
+
 // DeletePersonAndFaces removes a person together with every face assigned to
 // them, so the group is not rebuilt by the next grouping pass. Returns the
 // number of faces removed.
 func (s *FaceStore) DeletePersonAndFaces(ctx context.Context, personID string) (int, error) {
+	var n int
+	err := retryBusy(ctx, func() error {
+		var err error
+		n, err = s.deletePersonAndFacesOnce(ctx, personID)
+		return err
+	})
+	return n, err
+}
+
+func (s *FaceStore) deletePersonAndFacesOnce(ctx context.Context, personID string) (int, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("delete person begin: %w", err)
@@ -760,6 +916,16 @@ var crowdSQL = `(? > 0 AND COALESCE(
 // named them; names a person chose are kept. Removing the rule later rescans
 // the photos. Returns the number of faces removed.
 func (s *FaceStore) DropSkippedFaces(ctx context.Context) (int, error) {
+	var n int
+	err := retryBusy(ctx, func() error {
+		var err error
+		n, err = s.dropSkippedFacesOnce(ctx)
+		return err
+	})
+	return n, err
+}
+
+func (s *FaceStore) dropSkippedFacesOnce(ctx context.Context) (int, error) {
 	// Every pass calls this, nearly always with nothing to do. Ask first, so
 	// it takes no write lock then: a needless one made concurrent edits (a
 	// merge while a regroup ran) fail with SQLITE_BUSY.
@@ -1049,6 +1215,10 @@ func (s *FaceStore) groupingState(ctx context.Context, crowdLimit int) ([]cluste
 // faces, creates "Person N" for new groups, refreshes covers that no longer
 // show one of the person's faces, and deletes automatic people left empty.
 func (s *FaceStore) applyGroupPlan(ctx context.Context, faces []clusterFace, plan *groupPlan) error {
+	return retryBusy(ctx, func() error { return s.applyGroupPlanOnce(ctx, faces, plan) })
+}
+
+func (s *FaceStore) applyGroupPlanOnce(ctx context.Context, faces []clusterFace, plan *groupPlan) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("grouping begin: %w", err)

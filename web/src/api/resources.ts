@@ -86,7 +86,9 @@ export function useLibraryResource<T>(
   // Serialising the inputs gives a cheap, stable identity for "the request this
   // result belongs to". It is a plain string, so comparing it in the effect's
   // dependency list works by value without a memo.
-  const key = active ? `${libraryId}|${JSON.stringify(deps)}|${reloadKey}` : null;
+  // A reload is not part of the key: like a change on disk, it fetches again
+  // behind the data already on screen instead of blanking the page.
+  const key = active ? `${libraryId}|${JSON.stringify(deps)}` : null;
   const cacheKey = active && cacheAs ? `${cacheAs}|${libraryId}|${JSON.stringify(deps)}` : null;
   const cached = cacheKey ? (resultCache.get(cacheKey) as Cached<T> | undefined) : undefined;
   // Only the first load after mounting may be answered from the cache; a
@@ -117,7 +119,7 @@ export function useLibraryResource<T>(
       cancelled = true;
     };
     // The key encodes every input, so it is the only dependency that matters.
-  }, [key, cacheKey, libraryId, changeTick]);
+  }, [key, cacheKey, libraryId, changeTick, reloadKey]);
 
   const current = key !== null && settled?.key === key ? settled : null;
 
