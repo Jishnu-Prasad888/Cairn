@@ -14,6 +14,17 @@ The most important architectural idea:
 Your filesystem is the source of truth for actual media files. Point Cairn at a
 directory full of years of photos and videos and it indexes them where they are.
 
+![The Photos page: a grid of photos from several libraries, with filters, timeline and sorting](docs/images/photos.jpg)
+
+## Screenshots
+
+| | |
+| --- | --- |
+| **Files**: browse your folders as they are on disk<br>![A folder of photos open on the Files page](docs/images/files.jpg) | **Memories**: write the story behind your photos<br>![A memory with a title, date, place, text and a photo](docs/images/memories.jpg) |
+| **People**: faces grouped on your own machine<br>![Round portraits of the people found in a library](docs/images/people.jpg) | **Similar photos**: find near-duplicates to trim<br>![A group of similar photos to review](docs/images/similar-photos.jpg) |
+| **Libraries**: index folders in place<br>![Two libraries with their folders and file counts](docs/images/libraries.jpg) | **Permissions**: choose who can do what<br>![Adding a permission grant for a library](docs/images/permissions.jpg) |
+| **Machine learning**: optional, and always local<br>![Settings for similar images and faces](docs/images/machine-learning.jpg) | **Landing page**: what visitors see before signing in<br>![Cairn's landing page](docs/images/landing.jpg) |
+
 ## Current status
 
 v1.0 — feature-complete. Phases 0–22 are merged to `main` (see
