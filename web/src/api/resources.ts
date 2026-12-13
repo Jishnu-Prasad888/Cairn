@@ -20,6 +20,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { useLibrariesChangeTick, useLibraryChangeTick } from './libraryEvents';
 import { useLibraryGate } from './libraries';
+import { readCached, resourceKey, writeCached } from './resourceCache';
 
 /** The states every page has to handle. */
 export interface AsyncResource<T> {
@@ -59,7 +60,8 @@ function toMessage(error: unknown): string {
  * `cacheAs` names a result worth keeping across visits (an expensive scan, say).
  * Coming back to the page then shows the last result at once instead of a
  * spinner, and only asks the server again when that result is older than
- * {@link CACHE_FRESH_MS}, when the library changed on disk, or on `reload`.
+ * {@link CACHE_FRESH_MS}, when it was marked out of date (`markStale`), when the
+ * library changed on disk, or on `reload`.
  */
 export function useLibraryResource<T>(
   fn: (libraryId: string) => Promise<T>,
@@ -89,8 +91,8 @@ export function useLibraryResource<T>(
   // A reload is not part of the key: like a change on disk, it fetches again
   // behind the data already on screen instead of blanking the page.
   const key = active ? `${libraryId}|${JSON.stringify(deps)}` : null;
-  const cacheKey = active && cacheAs ? `${cacheAs}|${libraryId}|${JSON.stringify(deps)}` : null;
-  const cached = cacheKey ? (resultCache.get(cacheKey) as Cached<T> | undefined) : undefined;
+  const cacheKey = active && cacheAs ? resourceKey(cacheAs, libraryId, deps) : null;
+  const cached = cacheKey ? readCached<T>(cacheKey) : undefined;
   // Only the first load after mounting may be answered from the cache; a
   // reload, a change on disk or new inputs always go to the server.
   const firstLoad = useRef(true);
@@ -100,7 +102,7 @@ export function useLibraryResource<T>(
     const first = firstLoad.current;
     firstLoad.current = false;
     if (first && cacheKey) {
-      const hit = resultCache.get(cacheKey);
+      const hit = readCached<T>(cacheKey);
       if (hit && Date.now() - hit.at < CACHE_FRESH_MS) return;
     }
     let cancelled = false;
@@ -108,7 +110,7 @@ export function useLibraryResource<T>(
       .current(libraryId)
       .then((data) => {
         if (cancelled) return;
-        if (cacheKey) resultCache.set(cacheKey, { at: Date.now(), data });
+        if (cacheKey) writeCached(cacheKey, data);
         setSettled({ key, status: 'ok', data });
       })
       .catch((error: unknown) => {
@@ -138,19 +140,6 @@ export function useLibraryResource<T>(
 
 /** How long a cached result (see `cacheAs`) is shown without asking again. */
 export const CACHE_FRESH_MS = 5 * 60 * 1000;
-
-interface Cached<T> {
-  at: number;
-  data: T;
-}
-
-/** Results kept across page visits, for the life of the tab. */
-const resultCache = new Map<string, Cached<unknown>>();
-
-/** Test hook: forget every cached result. */
-export function clearResourceCache() {
-  resultCache.clear();
-}
 
 export interface AggregatedLibraryResource<T> {
   /**

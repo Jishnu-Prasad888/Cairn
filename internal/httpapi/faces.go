@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,6 +47,12 @@ func (s *Server) facesLib(w http.ResponseWriter, r *http.Request, u *auth.User, 
 func (s *Server) handleFaceStatus(w http.ResponseWriter, r *http.Request, u *auth.User) {
 	lib, ok := s.facesLib(w, r, u, true)
 	if !ok {
+		return
+	}
+	// ?brief=1 leaves the counts out: they take a while on a large library,
+	// and a page waiting for a pass asks every second.
+	if r.URL.Query().Get("brief") == "1" {
+		writeJSON(w, s.logger, http.StatusOK, s.faces.RunStatus())
 		return
 	}
 	st, err := s.faces.Status(r.Context(), lib.Root)
@@ -270,6 +277,38 @@ func (s *Server) handleDeletePerson(w http.ResponseWriter, r *http.Request, u *a
 	writeJSON(w, s.logger, http.StatusOK, map[string]any{"deleted": true})
 }
 
+// handleDeletePeople — POST /api/v1/libraries/{id}/people/delete
+// Body {"person_ids": [...], "delete_faces": bool}: removes several people in
+// one transaction, optionally with their faces.
+func (s *Server) handleDeletePeople(w http.ResponseWriter, r *http.Request, u *auth.User) {
+	lib, ok := s.facesLib(w, r, u, true)
+	if !ok || !s.requireCap(w, r, u, authz.LibraryKey(lib.ID), authz.CapDelete) {
+		return
+	}
+	var body struct {
+		PersonIDs   []string `json:"person_ids"`
+		DeleteFaces bool     `json:"delete_faces"`
+	}
+	if err := readJSON(w, r, &body); err != nil {
+		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
+		return
+	}
+	if len(body.PersonIDs) == 0 || len(body.PersonIDs) > maxBulkFaces {
+		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest,
+			CodeBadRequest, fmt.Sprintf("Send between 1 and %d person ids.", maxBulkFaces))
+		return
+	}
+	people, faces, err := s.faces.DeletePeople(r.Context(), lib.Root, body.PersonIDs, body.DeleteFaces)
+	if err != nil {
+		s.writeFaceError(w, r, err)
+		return
+	}
+	if !body.DeleteFaces {
+		s.faces.RegroupSoon(lib.Root)
+	}
+	writeJSON(w, s.logger, http.StatusOK, map[string]any{"deleted": people, "faces_removed": faces})
+}
+
 // handleDeleteFace — DELETE /api/v1/libraries/{id}/faces/{faceID}
 // Removes one face for good: it is not detected again.
 func (s *Server) handleDeleteFace(w http.ResponseWriter, r *http.Request, u *auth.User) {
@@ -394,23 +433,28 @@ func (s *Server) handleMergePeople(w http.ResponseWriter, r *http.Request, u *au
 		return
 	}
 	var body struct {
-		SourcePersonID string `json:"source_person_id"`
+		SourcePersonID  string   `json:"source_person_id"`
+		SourcePersonIDs []string `json:"source_person_ids"`
 	}
 	if err := readJSON(w, r, &body); err != nil {
 		writeDomainError(w, s.logger, requestIDOrEmpty(r), err)
 		return
 	}
-	if body.SourcePersonID == "" {
+	sources := body.SourcePersonIDs
+	if body.SourcePersonID != "" {
+		sources = append(sources, body.SourcePersonID)
+	}
+	if len(sources) == 0 || len(sources) > maxBulkFaces {
 		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest,
-			CodeBadRequest, "source_person_id is required.")
+			CodeBadRequest, "source_person_id or source_person_ids is required.")
 		return
 	}
-	if body.SourcePersonID == r.PathValue("personID") {
+	if slices.Contains(sources, r.PathValue("personID")) {
 		writeError(w, s.logger, requestIDOrEmpty(r), http.StatusBadRequest,
 			CodeBadRequest, "Cannot merge a person into itself.")
 		return
 	}
-	joined, err := s.faces.MergePerson(r.Context(), lib.Root, r.PathValue("personID"), body.SourcePersonID)
+	joined, err := s.faces.MergePeople(r.Context(), lib.Root, r.PathValue("personID"), sources)
 	if err != nil {
 		s.writeFaceError(w, r, err)
 		return
@@ -563,7 +607,9 @@ var faceCropSlots = make(chan struct{}, 2)
 
 func writeFaceJPEG(w http.ResponseWriter, data []byte) {
 	w.Header().Set("Content-Type", "image/jpeg")
-	w.Header().Set("Cache-Control", "public, max-age=3600")
+	// A face never changes under its id (detecting again makes new ids), so
+	// the browser need not ask for its picture twice.
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	_, _ = w.Write(data)
 }
 

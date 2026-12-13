@@ -159,6 +159,7 @@ func TestFaceEndpointsRequireAdmin(t *testing.T) {
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/ml/faces/cluster"},
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/ml/faces/purge"},
 		{http.MethodPost, "/api/v1/libraries/" + libID + "/faces/delete"},
+		{http.MethodPost, "/api/v1/libraries/" + libID + "/people/delete"},
 	} {
 		rec := fresh.roundTrip(t, req.method, req.path, "")
 		if rec.Code != http.StatusUnauthorized && rec.Code != http.StatusForbidden {
@@ -270,6 +271,15 @@ func TestFaceStatusPassClusterAndPurge(t *testing.T) {
 		"/api/v1/libraries/"+libID+"/faces/"+twoFace.CoverFaceID+"/image", "")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET face image = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if cc := rec.Header().Get("Cache-Control"); !strings.Contains(cc, "immutable") {
+		t.Errorf("face image cache-control = %q, want immutable", cc)
+	}
+	// The brief status answers without counting anything.
+	brief := client.roundTrip(t, http.MethodGet, "/api/v1/libraries/"+libID+"/ml/faces?brief=1", "")
+	if body := brief.Body.String(); brief.Code != http.StatusOK ||
+		!strings.Contains(body, `"enabled":true`) || !strings.Contains(body, `"faces":0`) {
+		t.Errorf("brief status = %d body=%s", brief.Code, body)
 	}
 	if ct := rec.Header().Get("Content-Type"); ct != "image/jpeg" {
 		t.Errorf("face image content-type = %q", ct)
@@ -445,7 +455,17 @@ func TestFaceStatusPassClusterAndPurge(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Errorf("bulk assign with no ids = %d, want 400", rec.Code)
 	}
-	rec = client.roundTrip(t, http.MethodDelete, "/api/v1/libraries/"+libID+"/people/"+twin.Person.ID, "")
+	// Bulk merge and bulk people delete refuse an empty or self-referring list.
+	for path, body := range map[string]string{
+		"/people/" + twin.Person.ID + "/merge": `{"source_person_ids":["` + twin.Person.ID + `"]}`,
+		"/people/delete":                       `{"person_ids":[]}`,
+	} {
+		if rec := client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+path, body); rec.Code != http.StatusBadRequest {
+			t.Errorf("POST %s %s = %d, want 400", path, body, rec.Code)
+		}
+	}
+	rec = client.roundTrip(t, http.MethodPost, "/api/v1/libraries/"+libID+"/people/delete",
+		`{"person_ids":["`+twin.Person.ID+`"],"delete_faces":false}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete Twin = %d body=%s", rec.Code, rec.Body.String())
 	}

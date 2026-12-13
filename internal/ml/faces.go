@@ -202,8 +202,10 @@ type FaceStatus struct {
 	ProgressTotal int `json:"progress_total"`
 }
 
-// Status reports the face state for the library at root.
-func (m *FaceManager) Status(ctx context.Context, root string) (*FaceStatus, error) {
+// RunStatus reports whether faces are on and how far a running pass is,
+// leaving the counts at zero. It reads no database, so it is cheap enough to
+// ask every second while a pass runs.
+func (m *FaceManager) RunStatus() *FaceStatus {
 	provName := "none"
 	provVersion := 0
 	if p := m.prov(); p != nil {
@@ -217,6 +219,12 @@ func (m *FaceManager) Status(ctx context.Context, root string) (*FaceStatus, err
 		Running:         m.running.Load() > 0,
 	}
 	st.ProgressDone, st.ProgressTotal = m.Progress()
+	return st
+}
+
+// Status reports the face state for the library at root.
+func (m *FaceManager) Status(ctx context.Context, root string) (*FaceStatus, error) {
+	st := m.RunStatus()
 	if !st.Enabled {
 		return st, nil
 	}
@@ -679,6 +687,19 @@ func (m *FaceManager) DeletePersonAndFaces(ctx context.Context, root, personID s
 	return NewFaceStore(db.DB()).DeletePersonAndFaces(ctx, personID)
 }
 
+// DeletePeople removes several people at once; see FaceStore.DeletePeople.
+func (m *FaceManager) DeletePeople(ctx context.Context, root string, personIDs []string, withFaces bool) (people, faces int, err error) {
+	if !m.Enabled() {
+		return 0, 0, ErrFacesDisabled
+	}
+	db, err := openLibraryDB(root)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = db.Close() }()
+	return NewFaceStore(db.DB()).DeletePeople(ctx, personIDs, withFaces)
+}
+
 // DeleteFace removes one face for good; it is not detected again.
 func (m *FaceManager) DeleteFace(ctx context.Context, root, faceID string) error {
 	if !m.Enabled() {
@@ -739,6 +760,11 @@ func (m *FaceManager) RegroupSoon(root string) {
 
 // MergePerson folds source into keep (used for consolidating duplicates).
 func (m *FaceManager) MergePerson(ctx context.Context, root, keepID, sourceID string) (consolidated int, err error) {
+	return m.MergePeople(ctx, root, keepID, []string{sourceID})
+}
+
+// MergePeople folds every source into keep in one transaction.
+func (m *FaceManager) MergePeople(ctx context.Context, root, keepID string, sourceIDs []string) (consolidated int, err error) {
 	if !m.Enabled() {
 		return 0, ErrFacesDisabled
 	}
@@ -749,7 +775,7 @@ func (m *FaceManager) MergePerson(ctx context.Context, root, keepID, sourceID st
 	defer func() { _ = db.Close() }()
 	store := NewFaceStore(db.DB())
 	// A hand merge is the user saying "these are the same person".
-	if err := store.MergeAs(ctx, keepID, sourceID, "manual"); err != nil {
+	if err := store.MergePeopleAs(ctx, keepID, sourceIDs, "manual"); err != nil {
 		return 0, err
 	}
 	n, err := m.consolidate(ctx, store, keepID)

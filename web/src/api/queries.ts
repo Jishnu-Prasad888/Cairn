@@ -21,6 +21,7 @@ import {
   query,
 } from './client';
 import type { UploadProgress } from './client';
+import { peopleChanged } from './peopleCache';
 import type {
   Album,
   AlbumListResponse,
@@ -348,6 +349,9 @@ export interface SearchParams {
   max_size?: number | undefined;
   from?: string | undefined;
   to?: string | undefined;
+  /** Sort order; a text query is always ordered by relevance instead. */
+  sort?: FileSort | undefined;
+  order?: SortOrder | undefined;
   cursor?: string | undefined;
   limit?: number | undefined;
 }
@@ -470,24 +474,68 @@ export const getMemory = (libraryId: string, memoryId: string) =>
 
 /* ------------------------------ people ----------------------------- */
 
+/**
+ * Every call that changes people or faces goes through here, so the People
+ * page knows the list it kept is out of date. A failed call counts too: part
+ * of it may have been done.
+ */
+function editsPeople<T>(
+  libraryId: string | undefined,
+  request: Promise<T>,
+  known?: Parameters<typeof peopleChanged>[1],
+): Promise<T> {
+  return request.then(
+    (answer) => {
+      peopleChanged(libraryId, known);
+      return answer;
+    },
+    (error: unknown) => {
+      peopleChanged(libraryId);
+      throw error;
+    },
+  );
+}
+
 export const listPeople = (libraryId: string) =>
   apiGet<{ people: Person[] }>(`/libraries/${libraryId}/people`);
 
 export const createPerson = (libraryId: string, name: string) =>
-  apiPost<PersonEnvelope>(`/libraries/${libraryId}/people`, { name });
+  editsPeople(libraryId, apiPost<PersonEnvelope>(`/libraries/${libraryId}/people`, { name }));
 
 export const renamePerson = (libraryId: string, personId: string, name: string) =>
-  apiPost<{ renamed: boolean }>(`/libraries/${libraryId}/people/${personId}/rename`, { name });
+  editsPeople(
+    libraryId,
+    apiPost<{ renamed: boolean }>(`/libraries/${libraryId}/people/${personId}/rename`, { name }),
+    { renamed: { id: personId, name } },
+  );
 
 /** Delete a person; with `withFaces` their faces go too, so the group is not rebuilt. */
 export const deletePerson = (libraryId: string, personId: string, withFaces = false) =>
-  apiDelete<{ deleted: boolean; faces_removed?: number }>(
-    `/libraries/${libraryId}/people/${personId}${withFaces ? '?faces=delete' : ''}`,
+  editsPeople(
+    libraryId,
+    apiDelete<{ deleted: boolean; faces_removed?: number }>(
+      `/libraries/${libraryId}/people/${personId}${withFaces ? '?faces=delete' : ''}`,
+    ),
+    { removed: [personId] },
+  );
+
+/** Delete several people at once, with their faces when `withFaces` is set. */
+export const deletePeople = (libraryId: string, personIds: readonly string[], withFaces: boolean) =>
+  editsPeople(
+    libraryId,
+    apiPost<{ deleted: number; faces_removed: number }>(`/libraries/${libraryId}/people/delete`, {
+      person_ids: personIds,
+      delete_faces: withFaces,
+    }),
+    { removed: personIds },
   );
 
 /** Delete one detected face for good; it is not detected again. */
 export const deleteFace = (libraryId: string, faceId: string) =>
-  apiDelete<{ deleted: boolean }>(`/libraries/${libraryId}/faces/${faceId}`);
+  editsPeople(
+    libraryId,
+    apiDelete<{ deleted: boolean }>(`/libraries/${libraryId}/faces/${faceId}`),
+  );
 
 /** Most face ids one bulk request carries; larger selections go in parts. */
 const BULK_FACES = 2000;
@@ -496,9 +544,12 @@ const BULK_FACES = 2000;
 export async function deleteFaces(libraryId: string, faceIds: readonly string[]): Promise<number> {
   let deleted = 0;
   for (let i = 0; i < faceIds.length; i += BULK_FACES) {
-    const resp = await apiPost<{ deleted: number }>(`/libraries/${libraryId}/faces/delete`, {
-      face_ids: faceIds.slice(i, i + BULK_FACES),
-    });
+    const resp = await editsPeople(
+      libraryId,
+      apiPost<{ deleted: number }>(`/libraries/${libraryId}/faces/delete`, {
+        face_ids: faceIds.slice(i, i + BULK_FACES),
+      }),
+    );
     deleted += resp.deleted;
   }
   return deleted;
@@ -511,9 +562,12 @@ export async function assignFaces(
   faceIds: readonly string[],
 ): Promise<void> {
   for (let i = 0; i < faceIds.length; i += BULK_FACES) {
-    await apiPost(`/libraries/${libraryId}/people/${personId}/faces`, {
-      face_ids: faceIds.slice(i, i + BULK_FACES),
-    });
+    await editsPeople(
+      libraryId,
+      apiPost(`/libraries/${libraryId}/people/${personId}/faces`, {
+        face_ids: faceIds.slice(i, i + BULK_FACES),
+      }),
+    );
   }
 }
 
@@ -524,14 +578,24 @@ export async function unassignFaces(
   faceIds: readonly string[],
 ): Promise<void> {
   for (let i = 0; i < faceIds.length; i += BULK_FACES) {
-    await apiPost(`/libraries/${libraryId}/people/${personId}/faces/remove`, {
-      face_ids: faceIds.slice(i, i + BULK_FACES),
-    });
+    await editsPeople(
+      libraryId,
+      apiPost(`/libraries/${libraryId}/people/${personId}/faces/remove`, {
+        face_ids: faceIds.slice(i, i + BULK_FACES),
+      }),
+    );
   }
 }
 
 export const getFaceStatus = (libraryId: string) =>
   apiGet<FaceStatus>(`/libraries/${libraryId}/ml/faces`);
+
+/**
+ * Only whether faces are on and how far a running pass is; every count is 0.
+ * The counts take the server a while on a large library, this does not.
+ */
+export const getFaceRunStatus = (libraryId: string) =>
+  apiGet<FaceStatus>(`/libraries/${libraryId}/ml/faces?brief=1`);
 
 /**
  * The unassigned-face pool, i.e. the faces clustering has not yet given a
@@ -550,27 +614,60 @@ export const getPerson = (libraryId: string, personId: string) =>
   apiGet<PersonDetail>(`/libraries/${libraryId}/people/${personId}`);
 
 export const setPersonCover = (libraryId: string, personId: string, faceId: string) =>
-  apiPost<{ cover_set: boolean }>(`/libraries/${libraryId}/people/${personId}/cover`, {
-    face_id: faceId,
-  });
+  editsPeople(
+    libraryId,
+    apiPost<{ cover_set: boolean }>(`/libraries/${libraryId}/people/${personId}/cover`, {
+      face_id: faceId,
+    }),
+  );
 
 /**
  * Merge `sourceId` into `personId`: the source person disappears and their
  * faces move to the target. The direction matters — the URL is the survivor.
  */
 export const mergePeople = (libraryId: string, personId: string, sourceId: string) =>
-  apiPost<{ merged: boolean; consolidated?: number }>(
-    `/libraries/${libraryId}/people/${personId}/merge`,
-    {
-      source_person_id: sourceId,
-    },
+  editsPeople(
+    libraryId,
+    apiPost<{ merged: boolean; consolidated?: number }>(
+      `/libraries/${libraryId}/people/${personId}/merge`,
+      {
+        source_person_id: sourceId,
+      },
+    ),
+    { removed: [sourceId] },
+  );
+
+/** Merge several people into `personId` at once: all of them, or none. */
+export const mergeManyPeople = (
+  libraryId: string,
+  personId: string,
+  sourceIds: readonly string[],
+) =>
+  editsPeople(
+    libraryId,
+    apiPost<{ merged: boolean; consolidated?: number }>(
+      `/libraries/${libraryId}/people/${personId}/merge`,
+      { source_person_ids: sourceIds },
+    ),
+    { removed: sourceIds },
   );
 
 export const assignFace = (libraryId: string, personId: string, faceId: string) =>
-  apiPost<{ assigned: boolean }>(`/libraries/${libraryId}/people/${personId}/faces/${faceId}`, {});
+  editsPeople(
+    libraryId,
+    apiPost<{ assigned: boolean }>(
+      `/libraries/${libraryId}/people/${personId}/faces/${faceId}`,
+      {},
+    ),
+  );
 
 export const unassignFace = (libraryId: string, personId: string, faceId: string) =>
-  apiDelete<{ unassigned: boolean }>(`/libraries/${libraryId}/people/${personId}/faces/${faceId}`);
+  editsPeople(
+    libraryId,
+    apiDelete<{ unassigned: boolean }>(
+      `/libraries/${libraryId}/people/${personId}/faces/${faceId}`,
+    ),
+  );
 
 export const faceImageUrl = (libraryId: string, faceId: string): string =>
   `${API_BASE}/libraries/${libraryId}/faces/${faceId}/image`;
@@ -578,13 +675,24 @@ export const faceImageUrl = (libraryId: string, faceId: string): string =>
 /* ---------------------------- face passes ---------------------------- */
 
 export const runFacePass = (libraryId: string) =>
-  apiPost<{ library_id: string; status: string }>(`/libraries/${libraryId}/ml/faces/pass`);
+  editsPeople(
+    libraryId,
+    apiPost<{ library_id: string; status: string }>(`/libraries/${libraryId}/ml/faces/pass`),
+  );
 
 export const clusterFaces = (libraryId: string) =>
-  apiPost<{ library_id: string; status: string }>(`/libraries/${libraryId}/ml/faces/cluster`);
+  editsPeople(
+    libraryId,
+    apiPost<{ library_id: string; status: string }>(`/libraries/${libraryId}/ml/faces/cluster`),
+  );
 
 export const purgeFaces = (libraryId: string) =>
-  apiPost<{ library_id: string; faces_removed: number }>(`/libraries/${libraryId}/ml/faces/purge`);
+  editsPeople(
+    libraryId,
+    apiPost<{ library_id: string; faces_removed: number }>(
+      `/libraries/${libraryId}/ml/faces/purge`,
+    ),
+  );
 
 /* ------------------------- permissions/shares ---------------------- */
 
@@ -774,7 +882,7 @@ export const setMLSettings = (enabled: boolean) => apiPut<MLSettings>('/ml/setti
 
 /** Set the face-matching threshold; 0 restores the model's default. */
 export const setFaceThreshold = (face_threshold: number) =>
-  apiPut<MLSettings>('/ml/settings', { face_threshold });
+  editsPeople(undefined, apiPut<MLSettings>('/ml/settings', { face_threshold }));
 
 /** Run the models once this many new images are waiting (1 = every image). */
 export const setBatchSize = (batch_size: number) =>
@@ -782,7 +890,7 @@ export const setBatchSize = (batch_size: number) =>
 
 /** How many faces a photo may hold and still introduce new people; 0 turns the limit off. */
 export const setCrowdLimit = (crowd_limit: number) =>
-  apiPut<MLSettings>('/ml/settings', { crowd_limit });
+  editsPeople(undefined, apiPut<MLSettings>('/ml/settings', { crowd_limit }));
 
 /**
  * A path machine learning treats specially: `skip` leaves a file, or a folder
@@ -798,7 +906,10 @@ export const getMLRules = (libraryId: string) =>
   apiGet<{ rules: MLRule[] }>(`/libraries/${libraryId}/ml/rules`);
 
 export const saveMLRules = (libraryId: string, rules: MLRule[]) =>
-  apiPut<{ rules: MLRule[] }>(`/libraries/${libraryId}/ml/rules`, { rules });
+  editsPeople(
+    libraryId,
+    apiPut<{ rules: MLRule[] }>(`/libraries/${libraryId}/ml/rules`, { rules }),
+  );
 
 /**
  * Adds rules to a library's, replacing any rule already on the same path (one

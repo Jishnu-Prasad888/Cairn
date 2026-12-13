@@ -5,14 +5,15 @@
  * results (faces found but not yet grouped).
  */
 
-import { getFaceStatus } from './queries';
+import { getFaceRunStatus } from './queries';
 import type { FaceStatus } from './types';
 
 const POLL_MS = 1000;
 const GIVE_UP_MS = 30 * 60 * 1000;
 
 /**
- * Resolve with the final status once no face pass is running. Resolves with
+ * Resolve once no face pass is running, with the last status (its counts are
+ * not filled in; see `getFaceRunStatus`). Resolves with
  * null as soon as `signal` aborts, so an unmounted page stops polling.
  */
 export async function waitForFacePasses(
@@ -26,7 +27,7 @@ export async function waitForFacePasses(
   while (Date.now() < deadline && !signal?.aborted) {
     let status: FaceStatus;
     try {
-      status = await getFaceStatus(libraryId);
+      status = await getFaceRunStatus(libraryId);
     } catch {
       return null;
     }

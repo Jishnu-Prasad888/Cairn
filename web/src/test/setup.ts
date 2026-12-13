@@ -13,7 +13,7 @@ configure({ asyncUtilTimeout: 5000 });
 
 import { afterEach, beforeEach } from 'vitest';
 
-import { clearResourceCache } from '../api/resources';
+import { clearResourceCache } from '../api/resourceCache';
 import { clearListingCache } from '../components/media/useFileListing';
 import { forgetScrollPositions } from '../components/media/useScrollMemory';
 import { resetThumbBatch, setThumbBatching } from '../components/media/thumbBatch';

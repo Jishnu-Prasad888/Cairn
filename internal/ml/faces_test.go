@@ -607,6 +607,63 @@ func TestDeleteFacesInBulk(t *testing.T) {
 	}
 }
 
+// Several people can be merged or deleted in one go.
+func TestMergeAndDeletePeopleInBulk(t *testing.T) {
+	root := t.TempDir()
+	ctx := context.Background()
+	var files []imgSeed
+	for i, name := range []string{"a.png", "b.png", "c.png", "d.png"} {
+		img := image.NewRGBA(image.Rect(0, 0, 200, 200))
+		img.Set(40, 40, color.RGBA{R: 250, G: 250, B: 250, A: 255})
+		files = append(files, imgSeed{id: string(rune('a' + i)), rel: name, img: img})
+	}
+	seedFiles(t, root, files)
+	m := ml.NewFaceManager(tLog(), ml.FaceConfig{Enabled: true, Workers: 1, MinSize: 20, Threshold: 0.9}, fakeFaceProvider{})
+	if _, err := m.Pass(ctx, root); err != nil {
+		t.Fatal(err)
+	}
+	faces, err := m.Unassigned(ctx, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(faces) == 0 { // Pass already grouped them
+		people, _ := m.People(ctx, root)
+		faces, _ = m.PersonFaces(ctx, root, people[0].ID)
+	}
+	if len(faces) != 4 {
+		t.Fatalf("faces = %d, want 4", len(faces))
+	}
+	var ids []string
+	for i, name := range []string{"Ann", "Bea", "Cat", "Dee"} {
+		p, err := m.CreatePerson(ctx, root, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.AssignFace(ctx, root, p.ID, faces[i].ID); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, p.ID)
+	}
+
+	if _, err := m.MergePeople(ctx, root, ids[0], []string{ids[1], ids[2]}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := m.PersonFaces(ctx, root, ids[0]); len(got) != 3 {
+		t.Fatalf("Ann has %d faces after merging two people in, want 3", len(got))
+	}
+
+	// Dee goes but the face stays; then Ann goes with every face.
+	if p, f, err := m.DeletePeople(ctx, root, []string{ids[3], "no-such-person"}, false); err != nil || p != 1 || f != 0 {
+		t.Fatalf("DeletePeople = %d, %d, %v; want 1 person, 0 faces", p, f, err)
+	}
+	if p, f, err := m.DeletePeople(ctx, root, []string{ids[0]}, true); err != nil || p != 1 || f != 3 {
+		t.Fatalf("DeletePeople with faces = %d, %d, %v; want 1 person, 3 faces", p, f, err)
+	}
+	if st, _ := m.Status(ctx, root); st.Faces != 1 || st.People != 0 {
+		t.Errorf("status = %+v; want the one kept face and no people", st)
+	}
+}
+
 // Hand edits made while grouping writes in the background must not fail with
 // "database is locked": they wait and try again.
 func TestHandEditsSurviveConcurrentGrouping(t *testing.T) {

@@ -361,6 +361,58 @@ func TestSearchPersonFilter(t *testing.T) {
 	}
 }
 
+// Without text, results can be sorted, and paging visits every file once in
+// that order even when files share a sort value.
+func TestSearchSortPages(t *testing.T) {
+	ss, fs, _ := newTestStoreWithMediaStore(t)
+	ctx := context.Background()
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < 9; i++ {
+		// Three files share each date and each size.
+		mod := base.Add(time.Duration(i/3) * time.Hour)
+		if err := fs.UpsertFromPath(ctx, fmt.Sprintf("p%d.jpg", (i*5)%9), int64(900+200*(i/3)), mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sort := range []media.SortField{media.SortByModTime, media.SortBySize, media.SortByName} {
+		for _, order := range []media.SortOrder{media.SortAsc, media.SortDesc} {
+			var got []*media.File
+			cursor := ""
+			for pages := 0; pages < 10; pages++ {
+				page, err := ss.Search(ctx, search.SearchQuery{Sort: sort, Order: order, Limit: 2, Cursor: cursor})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range page.Results {
+					got = append(got, r.File)
+				}
+				if cursor = page.NextCursor; cursor == "" {
+					break
+				}
+			}
+			seen := map[string]bool{}
+			for i, f := range got {
+				seen[f.ID] = true
+				if i == 0 {
+					continue
+				}
+				a, b := got[i-1], f
+				if order == media.SortDesc {
+					a, b = b, a
+				}
+				if (sort == media.SortByModTime && a.ModTime.After(b.ModTime)) ||
+					(sort == media.SortBySize && a.SizeBytes > b.SizeBytes) ||
+					(sort == media.SortByName && a.RelPath > b.RelPath) {
+					t.Errorf("%s %s: %s and %s out of order", sort, order, got[i-1].RelPath, f.RelPath)
+				}
+			}
+			if len(got) != 9 || len(seen) != 9 {
+				t.Errorf("%s %s: got %d files (%d distinct), want 9", sort, order, len(got), len(seen))
+			}
+		}
+	}
+}
+
 func TestSearchSizeFilter(t *testing.T) {
 	ss, fs, _ := newTestStoreWithMediaStore(t)
 	ctx := context.Background()

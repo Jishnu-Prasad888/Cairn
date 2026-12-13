@@ -6,8 +6,8 @@
  *
  * - a plain listing uses `GET /files`, which honours sort order and folders;
  * - a query, a person/album/tag, or a date or size filter uses `GET /search`,
- *   because only search understands those (it returns relevance order, or id
- *   order without a query);
+ *   because only search understands those (typed words come back by relevance,
+ *   everything else in the chosen sort order);
  * - pages are fetched with the server's cursor and appended; a new query
  *   discards the old pages and cancels anything in flight.
  */
@@ -100,8 +100,10 @@ export interface FileListing {
    * jumping back to the top.
    */
   removeFile: (file: FileSummary) => void;
-  /** Whether this listing went through search (no sort order). */
+  /** Whether this listing went through search. */
   searching: boolean;
+  /** Whether it is ordered by relevance, so the chosen sort does not apply. */
+  ranked: boolean;
 }
 
 export function usesSearch(query: ListingQuery): boolean {
@@ -116,6 +118,11 @@ export function usesSearch(query: ListingQuery): boolean {
     query.from ||
     query.to,
   );
+}
+
+/** Typed words are answered by relevance; everything else can be sorted. */
+function isRanked(query: ListingQuery): boolean {
+  return query.q.trim() !== '';
 }
 
 function toBytes(mb: string): number | undefined {
@@ -143,6 +150,7 @@ function fetchPage(
       max_size: toBytes(query.maxSizeMb),
       from: query.from ? new Date(query.from).toISOString() : undefined,
       to: query.to ? new Date(`${query.to}T23:59:59`).toISOString() : undefined,
+      ...(isRanked(query) ? {} : { sort: query.sort, order: query.order }),
       cursor,
       limit: PAGE_SIZE,
     });
@@ -327,6 +335,7 @@ export function useFileListing(
     reload,
     removeFile,
     searching: usesSearch(query),
+    ranked: isRanked(query),
   };
 }
 
@@ -427,6 +436,7 @@ export interface AggregatedFileListing {
   reload: () => void;
   removeFile: (file: FileSummary) => void;
   searching: boolean;
+  ranked: boolean;
 }
 
 /** The first page of one library, plus its pagination cursor. */
@@ -612,18 +622,18 @@ export function useAggregatedFileListing(
     });
   }, []);
 
-  // Search has no meaningful global order (each library returns its own
-  // relevance or id order), so a searching listing keeps its per-library
-  // concatenation instead of the date/name weave below.
-  const searching = usesSearch(query);
+  // Relevance has no meaningful global order (each library ranks its own), so
+  // a ranked listing keeps its per-library concatenation instead of the
+  // date/name weave below.
+  const ranked = isRanked(query);
 
   const files = useMemo(() => {
     if (!current) return EMPTY_FILES;
     const list = current.pages.map((p) => p.files);
-    if (searching) return list.flat();
+    if (ranked) return list.flat();
     if (list.length <= 1) return list[0] ?? EMPTY_FILES;
     return interleave(list, compareFor(query.sort, query.order));
-  }, [current, searching, query.sort, query.order]);
+  }, [current, ranked, query.sort, query.order]);
   const folders = useMemo(() => {
     if (!current) return EMPTY_FOLDERS;
     const merged = current.pages
@@ -643,6 +653,7 @@ export function useAggregatedFileListing(
     loadMore,
     reload,
     removeFile,
-    searching,
+    searching: usesSearch(query),
+    ranked,
   };
 }

@@ -100,7 +100,7 @@ export function PeoplePanel({ libraryId, file }: { libraryId: string; file: File
                   <img src={thumbnailUrl(libraryId, { id: person.cover_file_id })} alt="" />
                 ) : null}
               </span>
-              <Link to={`/search?person=${person.id}`}>{person.name || 'Unnamed person'}</Link>
+              <Link to={`/people/${person.id}`}>{person.name || 'Unnamed person'}</Link>
               <span className="muted">
                 {person.face_count} {person.face_count === 1 ? 'photo' : 'photos'}
               </span>

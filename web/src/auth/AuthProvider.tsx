@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 
 import { apiGet, apiPost } from '../api/client';
+import { clearResourceCache } from '../api/resourceCache';
 import { clearListingCache } from '../components/media/useFileListing';
 import { forgetScrollPositions } from '../components/media/useScrollMemory';
 import type { AuthStatusResponse, User } from '../api/types';
@@ -22,6 +23,7 @@ export default function AuthProvider({ children }: { children: ReactNode }) {
   const userId = user?.id;
   useEffect(() => {
     clearListingCache();
+    clearResourceCache();
     forgetScrollPositions();
   }, [userId]);
 

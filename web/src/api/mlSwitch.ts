@@ -10,6 +10,7 @@
 
 import { useEffect, useSyncExternalStore } from 'react';
 
+import { peopleChanged } from './peopleCache';
 import { getMLSettings, setMLSettings } from './queries';
 
 let value: boolean | null = null;
@@ -18,6 +19,8 @@ let inflight: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
 function publish(next: boolean | null) {
+  // With ML off there are no people to show, and the other way round.
+  if (next !== value) peopleChanged();
   value = next;
   listeners.forEach((l) => l());
 }

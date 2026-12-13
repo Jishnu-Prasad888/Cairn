@@ -200,7 +200,7 @@ export function SearchBox({
             label: p.name,
             hint: 'Person',
             icon: 'person',
-            to: `/search?person=${p.id}`,
+            to: `/people/${p.id}`,
           }),
         );
       current.albums

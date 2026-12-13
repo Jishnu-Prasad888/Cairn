@@ -1,8 +1,12 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import type { ReactElement } from 'react';
+import { Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { deletePerson } from '../api/queries';
 import { bodyOf, called, json, mockApi, originalFetch, renderPage } from '../test/harness';
 import PeoplePage from './PeoplePage';
+import PersonPage from './PersonPage';
 
 const status = {
   enabled: true,
@@ -41,12 +45,14 @@ interface Options {
   versions?: unknown;
   /** Make moving several faces to Mom fail. */
   failBulkMove?: boolean;
+  /** What to render instead of the People page alone. */
+  page?: ReactElement;
 }
 
 function setup(options: Options = {}) {
   const fn = mockApi([
     (url) =>
-      /\/libraries\/lib1\/ml\/faces$/.test(url)
+      /\/libraries\/lib1\/ml\/faces(\?brief=1)?$/.test(url)
         ? json(options.faceStatus ?? status, options.faceStatusCode ?? 200)
         : undefined,
     (url) =>
@@ -92,10 +98,14 @@ function setup(options: Options = {}) {
       /\/people\/p2\/merge$/.test(url) && init?.method === 'POST'
         ? json({ merged: true })
         : undefined,
+    (url, init) =>
+      /\/libraries\/lib1\/people\/delete$/.test(url) && init?.method === 'POST'
+        ? json({ deleted: 2, faces_removed: 2 })
+        : undefined,
     (url) => (/\/people\/p1\/faces\/f\d$/.test(url) ? json({ assigned: true }) : undefined),
     (url) => (/\/people\/p[29]\/faces\/[fu]\d$/.test(url) ? json({ assigned: true }) : undefined),
     (url, init) =>
-      /\/people\/p1(\?faces=delete)?$/.test(url) && init?.method === 'DELETE'
+      /\/people\/p[12](\?faces=delete)?$/.test(url) && init?.method === 'DELETE'
         ? json({ deleted: true })
         : undefined,
     (url, init) =>
@@ -121,7 +131,7 @@ function setup(options: Options = {}) {
         ? json({ unassigned: 1 })
         : undefined,
   ]);
-  renderPage(<PeoplePage />);
+  renderPage(options.page ?? <PeoplePage />, options.page ? { route: '/people' } : {});
   return fn;
 }
 
@@ -151,7 +161,7 @@ describe('PeoplePage', () => {
     setup();
 
     expect(await screen.findByTestId('people-grid')).toBeInTheDocument();
-    expect(screen.getByTestId('people-stats')).toHaveTextContent('2 people · 2 faces to review');
+    expect(screen.getByTestId('people-stats')).toHaveTextContent('2 people · 1 face to review');
     expect(within(screen.getByTestId('person-p1')).getByText('Mom')).toBeInTheDocument();
   });
 
@@ -219,6 +229,46 @@ describe('PeoplePage', () => {
     });
   });
 
+  /** People and a person's page as the app routes them, for going to and fro. */
+  async function visitMom() {
+    const fetchMock = setup({
+      page: (
+        <Routes>
+          <Route path="/people" element={<PeoplePage />} />
+          <Route path="/people/:personId" element={<PersonPage />} />
+        </Routes>
+      ),
+    });
+    await screen.findByTestId('people-grid');
+    const before = fetchMock.mock.calls.length;
+    fireEvent.click(screen.getByRole('link', { name: /^Mom/ }));
+    await screen.findByTestId('person-head');
+    const asked = (from = before) =>
+      fetchMock.mock.calls
+        .slice(from)
+        .filter(([url]) => /\/lib1\/(faces|ml\/faces(\?.*)?)$/.test(String(url))).length;
+    return { fetchMock, asked };
+  }
+
+  it('is shown at once after visiting a person, without loading everybody again', async () => {
+    const { asked } = await visitMom();
+    fireEvent.click(screen.getByRole('link', { name: 'Back to People' }));
+    // Not "find": it must be there straight away, with no loading state.
+    expect(screen.getByTestId('people-grid')).toBeInTheDocument();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(asked()).toBe(0);
+  });
+
+  it('corrects the kept list and reads it again after a change elsewhere', async () => {
+    const { fetchMock, asked } = await visitMom();
+    await deletePerson('lib1', 'p2');
+    const from = fetchMock.mock.calls.length;
+    fireEvent.click(screen.getByRole('link', { name: 'Back to People' }));
+    expect(screen.getByTestId('person-p1')).toBeInTheDocument();
+    expect(screen.queryByTestId('person-p2')).toBeNull();
+    await waitFor(() => expect(asked(from)).toBeGreaterThan(0));
+  });
+
   it('expands a person to show their faces, fetched on demand', async () => {
     const fetchMock = setup();
     await screen.findByTestId('people-grid');
@@ -252,7 +302,62 @@ describe('PeoplePage', () => {
 
     expect(
       within(screen.getByTestId('person-p1')).getByRole('link', { name: /Mom/ }),
-    ).toHaveAttribute('href', '/search?person=p1');
+    ).toHaveAttribute('href', '/people/p1');
+  });
+
+  it('selects several people and merges them into the one kept', async () => {
+    const fetchMock = setup();
+    await screen.findByTestId('people-grid');
+
+    // The first check starts selecting; then a click on a portrait selects too.
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Mom' }));
+    const bar = screen.getByTestId('selection-bar');
+    expect(bar).toHaveTextContent('1 selected');
+    expect(screen.getByTestId('people-merge-selected')).toBeDisabled();
+    fireEvent.click(
+      within(screen.getByTestId('person-p2')).getByRole('link', { name: /Person 2/ }),
+    );
+    expect(bar).toHaveTextContent('2 selected');
+
+    fireEvent.click(screen.getByTestId('people-merge-selected'));
+    const dialog = await screen.findByTestId('merge-person-dialog');
+    // The one with a real name is kept unless told otherwise.
+    const keep = within(dialog).getByLabelText('Keep') as HTMLSelectElement;
+    expect(keep.value).toBe('p1');
+    fireEvent.change(keep, { target: { value: 'p2' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Merge' }));
+    await waitFor(() => {
+      expect(bodyOf(fetchMock, 'POST', '/people/p2/merge')).toEqual({ source_person_ids: ['p1'] });
+    });
+    await waitFor(() => expect(screen.queryByTestId('selection-bar')).not.toBeInTheDocument());
+  });
+
+  it('selects everyone from the Select button and deletes them after asking', async () => {
+    const fetchMock = setup();
+    await screen.findByTestId('people-grid');
+
+    fireEvent.click(screen.getByTestId('select-people'));
+    fireEvent.click(screen.getByRole('button', { name: 'Select all' }));
+    expect(screen.getByTestId('selection-bar')).toHaveTextContent('2 selected');
+    fireEvent.click(screen.getByTestId('people-delete-selected'));
+    const dialog = await screen.findByTestId('delete-person-dialog');
+    expect(dialog).toHaveTextContent('Delete 2 people?');
+    expect(called(fetchMock, 'POST', '/people/delete')).toBe(false);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => {
+      expect(bodyOf(fetchMock, 'POST', '/people/delete')).toEqual({
+        person_ids: ['p1', 'p2'],
+        delete_faces: true,
+      });
+    });
+  });
+
+  it('leaves people selection on Escape', async () => {
+    setup();
+    await screen.findByTestId('people-grid');
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Select Mom' }));
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('selection-bar')).not.toBeInTheDocument();
   });
 
   it('renames a person through the dialog', async () => {
@@ -324,7 +429,7 @@ describe('PeoplePage', () => {
 
   it('says so when there is nobody to merge into', async () => {
     mockApi([
-      (url) => (/\/libraries\/lib1\/ml\/faces$/.test(url) ? json(status) : undefined),
+      (url) => (/\/libraries\/lib1\/ml\/faces(\?brief=1)?$/.test(url) ? json(status) : undefined),
       (url) =>
         /\/libraries\/lib1\/people$/.test(url) ? json({ people: [people.people[0]] }) : undefined,
       (url) => (/\/libraries\/lib1\/faces$/.test(url) ? json(unassigned) : undefined),
@@ -529,7 +634,7 @@ describe('PeoplePage', () => {
   it('distinguishes "faces are off" from "this build has no face support"', async () => {
     mockApi([
       (url) =>
-        /\/libraries\/lib1\/ml\/faces$/.test(url)
+        /\/libraries\/lib1\/ml\/faces(\?brief=1)?$/.test(url)
           ? json(
               {
                 error: { code: 'SERVICE_UNAVAILABLE', message: 'ML is disabled', request_id: '1' },
@@ -548,7 +653,7 @@ describe('PeoplePage', () => {
   it('explains an unsupported build without pretending faces are merely empty', async () => {
     mockApi([
       (url) =>
-        /\/libraries\/lib1\/ml\/faces$/.test(url)
+        /\/libraries\/lib1\/ml\/faces(\?brief=1)?$/.test(url)
           ? json({ error: { code: 'NOT_FOUND', message: 'no such route', request_id: '1' } }, 404)
           : undefined,
     ]);
@@ -560,7 +665,7 @@ describe('PeoplePage', () => {
 
   it('follows a ?person= deep link straight to that card', async () => {
     mockApi([
-      (url) => (/\/libraries\/lib1\/ml\/faces$/.test(url) ? json(status) : undefined),
+      (url) => (/\/libraries\/lib1\/ml\/faces(\?brief=1)?$/.test(url) ? json(status) : undefined),
       (url) => (/\/libraries\/lib1\/people$/.test(url) ? json(people) : undefined),
       (url) => (/\/libraries\/lib1\/faces$/.test(url) ? json(unassigned) : undefined),
       (url) => (/\/libraries\/lib1\/people\/p1$/.test(url) ? json(personDetail) : undefined),
@@ -574,7 +679,7 @@ describe('PeoplePage', () => {
   it('explains a failed face listing with a retry', async () => {
     mockApi([
       (url) =>
-        /\/libraries\/lib1\/ml\/faces$/.test(url)
+        /\/libraries\/lib1\/ml\/faces(\?brief=1)?$/.test(url)
           ? json(
               { error: { code: 'INTERNAL', message: 'Face index is corrupt.', request_id: '1' } },
               500,
@@ -598,7 +703,7 @@ describe('PeoplePage', () => {
 
   it('does not fetch faces until a card is opened', async () => {
     const fetchMock = mockApi([
-      (url) => (/\/libraries\/lib1\/ml\/faces$/.test(url) ? json(status) : undefined),
+      (url) => (/\/libraries\/lib1\/ml\/faces(\?brief=1)?$/.test(url) ? json(status) : undefined),
       (url) => (/\/libraries\/lib1\/people$/.test(url) ? json(people) : undefined),
       (url) => (/\/libraries\/lib1\/faces$/.test(url) ? json(unassigned) : undefined),
       (url) => (/\/libraries\/lib1\/people\/p1$/.test(url) ? json(personDetail) : undefined),
