@@ -65,6 +65,11 @@ type SearchQuery struct {
 	DateFrom time.Time
 	DateTo   time.Time
 
+	// Sort and Order arrange results when Text is empty; a text search is
+	// always ordered by relevance. An empty Sort keeps id order.
+	Sort  media.SortField
+	Order media.SortOrder
+
 	// Cursor is the last result seen, encoded by NextCursor. Used for keyset
 	// pagination in both the FTS and browse paths.
 	Cursor string
@@ -157,8 +162,20 @@ func (s *SearchStore) Search(ctx context.Context, q SearchQuery) (*SearchPage, e
 		if len(extraConds) > 0 {
 			whereClause += " AND " + strings.Join(extraConds, " AND ")
 		}
-		// Add cursor for browse pagination (keyset by id).
-		if q.Cursor != "" {
+		sortCol := sortColumn(q.Sort)
+		dir, cmp := "ASC", ">"
+		if q.Order == media.SortDesc {
+			dir, cmp = "DESC", "<"
+		}
+		orderBy := "f.id"
+		// Add cursor for browse pagination (keyset by sort value, then id).
+		if sortCol != "" {
+			orderBy = fmt.Sprintf("%s %s, f.id", sortCol, dir)
+			if value, id, ok := decodeSortCursor(q.Sort, q.Cursor); ok {
+				whereClause += fmt.Sprintf(" AND (%[1]s %[2]s ? OR (%[1]s = ? AND f.id > ?))", sortCol, cmp)
+				extraArgs = append(extraArgs, value, value, id)
+			}
+		} else if q.Cursor != "" {
 			pid := q.Cursor
 			if _, parsed, ok := decodeCursor(q.Cursor); ok {
 				pid = parsed
@@ -171,8 +188,8 @@ func (s *SearchStore) Search(ctx context.Context, q SearchQuery) (*SearchPage, e
 			       f.media_type, f.status, f.first_seen_at, f.last_seen_at, NULL
 			FROM indexed_files f
 			%s
-			ORDER BY f.id
-			LIMIT ?`, whereClause)
+			ORDER BY %s
+			LIMIT ?`, whereClause, orderBy)
 		queryArgs = append(extraArgs, q.Limit+1)
 	}
 
@@ -197,7 +214,12 @@ func (s *SearchStore) Search(ctx context.Context, q SearchQuery) (*SearchPage, e
 
 	page := &SearchPage{}
 	if len(results) > q.Limit {
-		page.NextCursor = encodeCursor(ranks[q.Limit-1], results[q.Limit-1].File.ID)
+		last := results[q.Limit-1].File
+		if q.Text == "" && sortColumn(q.Sort) != "" {
+			page.NextCursor = sortCursor(q.Sort, last)
+		} else {
+			page.NextCursor = encodeCursor(ranks[q.Limit-1], last.ID)
+		}
 		results = results[:q.Limit]
 	}
 	page.Results = results
@@ -332,6 +354,52 @@ func rankCursorCond(cursor string) (string, []any) {
 		return "", nil
 	}
 	return "(m.rank > ? OR (m.rank = ? AND f.id > ?))", []any{rank, rank, id}
+}
+
+// sortColumn is the column a sort field orders by; "" means the sort is not
+// asked for and results come in id order.
+func sortColumn(sort media.SortField) string {
+	switch sort {
+	case "":
+		return ""
+	case media.SortByModTime:
+		return "f.mod_time"
+	case media.SortBySize:
+		return "f.size_bytes"
+	default:
+		return "f.rel_path"
+	}
+}
+
+// sortCursor names the last row of a sorted page by its own sort value and id,
+// so paging still works when that file has been deleted since.
+func sortCursor(sort media.SortField, f *media.File) string {
+	var value string
+	switch sort {
+	case media.SortByModTime:
+		value = f.ModTime.UTC().Format(time.RFC3339Nano)
+	case media.SortBySize:
+		value = strconv.FormatInt(f.SizeBytes, 10)
+	default:
+		value = f.RelPath
+	}
+	return value + "|" + f.ID
+}
+
+// decodeSortCursor reverses sortCursor; ok=false for anything malformed.
+func decodeSortCursor(sort media.SortField, cursor string) (value any, id string, ok bool) {
+	i := strings.LastIndexByte(cursor, '|')
+	if i < 0 {
+		return nil, "", false
+	}
+	if sort == media.SortBySize {
+		n, err := strconv.ParseInt(cursor[:i], 10, 64)
+		if err != nil {
+			return nil, "", false
+		}
+		return n, cursor[i+1:], true
+	}
+	return cursor[:i], cursor[i+1:], true
 }
 
 // encodeCursor flattens a (rank, id) keyset value into an opaque string.

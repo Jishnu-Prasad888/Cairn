@@ -1,0 +1,70 @@
+/* One person: a back arrow, their portrait and name, and what can be done. */
+.person-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.person-head-face {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  padding: 0;
+  overflow: hidden;
+  color: var(--color-primary-ink);
+  background: var(--color-fill-active);
+  border: none;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.person-head-face:focus-visible {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 3px;
+}
+
+.person-head-face img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.person-head-titles {
+  flex: 1;
+  min-width: 0;
+}
+
+.person-head h1 {
+  margin: 0;
+  font-size: var(--font-size-3xl);
+  font-weight: var(--font-weight-medium);
+  letter-spacing: -0.01em;
+  overflow-wrap: anywhere;
+}
+
+.person-head-meta {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-secondary);
+}
+
+@media (max-width: 599px) {
+  .person-head {
+    flex-wrap: wrap;
+  }
+
+  .person-head-face {
+    width: 56px;
+    height: 56px;
+  }
+
+  .person-head h1 {
+    font-size: var(--font-size-2xl);
+  }
+
+  .person-head .header-controls {
+    width: 100%;
+  }
+}

@@ -22,6 +22,8 @@ Query parameters:
 | `max_size` | Maximum file size in bytes.                                    |
 | `from`     | `mod_time` lower bound (RFC3339).                              |
 | `to`       | `mod_time` upper bound (RFC3339).                              |
+| `sort`     | `mod_time`, `size`, or `name`. Ignored with `q` (relevance order). |
+| `order`    | `asc` (default) or `desc`.                                     |
 | `cursor`   | Pagination cursor returned as `next_cursor`.                   |
 | `limit`    | Page size, default 50, max 200.                                |
 

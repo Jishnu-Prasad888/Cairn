@@ -1,5 +1,5 @@
 import { Suspense } from 'react';
-import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation, useSearchParams } from 'react-router-dom';
 
 import RequireAuth from './auth/RequireAuth';
 import { LibrariesProvider } from './api/libraries';
@@ -32,6 +32,7 @@ const TagsPage = lazyPage(() => import('./pages/TagsPage'));
 const SettingsPage = lazyPage(() => import('./pages/SettingsPage'));
 const MemoriesPage = lazyPage(() => import('./pages/MemoriesPage'));
 const PeoplePage = lazyPage(() => import('./pages/PeoplePage'));
+const PersonPage = lazyPage(() => import('./pages/PersonPage'));
 const PublicSharePage = lazyPage(() => import('./pages/PublicSharePage'));
 
 /**
@@ -51,6 +52,16 @@ function LegacyMediaRedirect() {
 function LegacyBrowseRedirect() {
   const { search } = useLocation();
   return <Navigate to={`/search${search}`} replace />;
+}
+
+/** `/search?person=…` was a person's photos before people had their own page. */
+function SearchRoute() {
+  const [params] = useSearchParams();
+  const person = params.get('person');
+  if (person && [...params.keys()].every((k) => k === 'person')) {
+    return <Navigate to={`/people/${encodeURIComponent(person)}`} replace />;
+  }
+  return <SearchPage />;
 }
 
 /** Shown for the instant a lazily loaded page is fetched. */
@@ -84,7 +95,7 @@ export default function App() {
                   <Route path="/photos" element={<PhotosPage />} />
                   <Route path="/videos" element={<VideosPage />} />
                   <Route path="/files" element={<FilesPage />} />
-                  <Route path="/search" element={<SearchPage />} />
+                  <Route path="/search" element={<SearchRoute />} />
 
                   <Route path="/media" element={<LegacyMediaRedirect />} />
                   <Route path="/browse" element={<LegacyBrowseRedirect />} />
@@ -92,6 +103,7 @@ export default function App() {
                   <Route path="/albums" element={<AlbumsPage />} />
                   <Route path="/albums/:albumId" element={<AlbumsPage />} />
                   <Route path="/people" element={<PeoplePage />} />
+                  <Route path="/people/:personId" element={<PersonPage />} />
                   <Route path="/memories" element={<MemoriesPage />} />
                   <Route path="/memories/:memoryId" element={<MemoriesPage />} />
                   <Route path="/tags" element={<TagsPage />} />

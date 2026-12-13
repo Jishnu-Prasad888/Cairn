@@ -233,6 +233,7 @@ func (s *Server) Handler() http.Handler {
 			// delete capabilities.
 			mux.Handle("GET /api/v1/libraries/{id}/people", s.withAuth(allowAny, s.handleListPeople))
 			mux.Handle("POST /api/v1/libraries/{id}/people", s.withAuth(allowAny, s.handleCreatePerson))
+			mux.Handle("POST /api/v1/libraries/{id}/people/delete", s.withAuth(allowAny, s.handleDeletePeople))
 			mux.Handle("GET /api/v1/libraries/{id}/people/{personID}", s.withAuth(allowAny, s.handleGetPerson))
 			mux.Handle("POST /api/v1/libraries/{id}/people/{personID}/rename", s.withAuth(allowAny, s.handleRenamePerson))
 			mux.Handle("POST /api/v1/libraries/{id}/people/{personID}/cover", s.withAuth(allowAny, s.handleSetPersonCover))

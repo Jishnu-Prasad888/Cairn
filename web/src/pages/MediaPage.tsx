@@ -13,7 +13,7 @@
  * photo — lives in the URL, so Back, reload, and sharing a link all work.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 
 import { useAuth } from '../auth/authContext';
@@ -42,7 +42,7 @@ import {
 } from '../components/media/layout';
 import { FastScroller } from '../components/media/FastScroller';
 import { MediaGrid, MediaGridSkeleton } from '../components/media/MediaGrid';
-import { SelectionToolbar } from '../components/media/SelectionToolbar';
+import { type SelectionAction, SelectionToolbar } from '../components/media/SelectionToolbar';
 import { Timeline } from '../components/media/Timeline';
 import { useFavorites } from '../components/media/useFavorites';
 import {
@@ -52,7 +52,7 @@ import {
 } from '../components/media/useFileListing';
 import { useMediaActions } from '../components/media/useMediaActions';
 import { useScrollMemory } from '../components/media/useScrollMemory';
-import { useSelection } from '../components/media/useSelection';
+import { type Selection, useSelection } from '../components/media/useSelection';
 import { useTimelineAutoload } from '../components/media/useTimelineAutoload';
 import {
   EmptyState,
@@ -63,7 +63,7 @@ import {
   PageHeader,
 } from '../components/States';
 import { Icon, type IconName } from '../components/ui/Icon';
-import { Menu, type MenuAnchor, type MenuEntry } from '../components/ui/Menu';
+import { Menu, type MenuAnchor, type MenuEntry, type MenuItem } from '../components/ui/Menu';
 import { useToast } from '../components/ui/Toast';
 import { useFileDrop } from '../components/upload/useFileDrop';
 import { useUploads } from '../components/upload/UploadProvider';
@@ -96,6 +96,16 @@ export interface MediaPageConfig {
   /** A ruler at the foot of the screen for jumping around by date. */
   showTimeline?: boolean;
   subtitle?: string;
+  /** Only the photos of this person, who belongs to one library. */
+  person?: { id: string; libraryId: string };
+  /** Replaces the plain title row. */
+  header?: ReactNode;
+  /** Changes when something outside the page changed what it lists. */
+  refreshKey?: number;
+  /** Page-specific actions for the selection, before the standard ones. */
+  selectionExtra?: (selection: Selection) => SelectionAction[];
+  /** Page-specific items for a single file's menu. */
+  menuExtra?: (file: FileSummary) => MenuItem[];
   emptyTitle: string;
   emptyBody: string;
   emptyIcon?: IconName;
@@ -223,7 +233,8 @@ function MediaBrowser({
   const folder = folderMode ? (params.get('folder') ?? '') : '';
   const urlType = parseType(params.get('type'));
   const type = config.type ?? urlType;
-  const person = config.searchPage ? (params.get('person') ?? undefined) : undefined;
+  const person =
+    config.person?.id ?? (config.searchPage ? (params.get('person') ?? undefined) : undefined);
   const album = config.searchPage ? (params.get('album') ?? undefined) : undefined;
   const tag = config.searchPage ? (params.get('tag') ?? undefined) : undefined;
 
@@ -231,7 +242,9 @@ function MediaBrowser({
   // it). At the root with no pin and several libraries open, the page merges
   // them all instead — that is the aggregated view.
   const libParam = params.get('lib');
-  const pinId = libParam && openLibraryIds.includes(libParam) ? libParam : undefined;
+  const pinId =
+    config.person?.libraryId ??
+    (libParam && openLibraryIds.includes(libParam) ? libParam : undefined);
   const merged = multiOpen && pinId === undefined && (folderMode ? folder === '' : true);
   // The single library everything routes to when not merging.
   const scopedId = merged ? undefined : (pinId ?? primaryId);
@@ -336,15 +349,17 @@ function MediaBrowser({
     withFolders: folderMode && !q,
   };
 
+  const refreshKey = uploads.completed + tagRefresh + (config.refreshKey ?? 0);
+
   // In the merged view every open library is listed; otherwise the pinned (or
   // only) library is. The unused variant is disabled, so only one fetch runs.
   const mergedListing = useAggregatedFileListing(openLibraryIds, query, {
     enabled: merged, // offline libraries are skipped one at a time inside
-    refreshKey: uploads.completed + tagRefresh,
+    refreshKey,
   });
   const singleListing = useFileListing(scopedId ?? '', query, {
     enabled: !merged && !offline,
-    refreshKey: uploads.completed + tagRefresh,
+    refreshKey,
   });
   const listing = merged ? mergedListing : singleListing;
   const { files, total } = listing;
@@ -451,6 +466,7 @@ function MediaBrowser({
     selection,
     favorites,
     ops,
+    extraMenu: config.menuExtra,
     extra: canActOnFiles
       ? [
           {
@@ -468,7 +484,7 @@ function MediaBrowser({
             testId: 'selection-copy',
           },
         ]
-      : [],
+      : (config.selectionExtra?.(selection) ?? []),
     onChanged: listing.reload,
     onShowInFolder: folderMode
       ? undefined
@@ -628,7 +644,7 @@ function MediaBrowser({
   });
 
   const timelineVisible =
-    showTimeline && timelineOpen && (folderMode ? !q : sort === 'mod_time' && !listing.searching);
+    showTimeline && timelineOpen && (folderMode ? !q : sort === 'mod_time' && !listing.ranked);
   // While the timeline is open its magnifiers choose the slice of time — and
   // the grid's headings follow, so a tick on the ruler is a heading below.
   // Never coarser than what is loaded can split, or it would all be one group.
@@ -643,7 +659,7 @@ function MediaBrowser({
   // date-woven grid and deliberately has none — its tiles are sized purely by
   // how many items there are, whatever library each came from.
   const grouping: Grouping =
-    config.grouping && sort === 'mod_time' && !listing.searching && !merged
+    config.grouping && sort === 'mod_time' && !listing.ranked && !merged
       ? timelineVisible
         ? scale
         : config.grouping
@@ -668,6 +684,9 @@ function MediaBrowser({
     `${pathname}|${merged ? openLibraryIds.join(',') : scopedId}|${view}|${JSON.stringify(query)}`,
     ready,
   );
+  // A person's page always goes through search; without a filter of the
+  // reader's own, an empty one is simply empty.
+  const noMatches = listing.searching && (!config.person || filtersActive);
   const nothingHere = ready && !listing.error && files.length === 0 && folders.length === 0;
 
   return (
@@ -686,70 +705,72 @@ function MediaBrowser({
         />
       )}
 
-      <PageHeader
-        title={config.title}
-        subtitle={subtitle}
-        controls={
-          canUpload && (
-            <>
-              {folderMode && !q && (
-                <button
-                  type="button"
-                  className="button"
-                  onClick={() => setNewFolderOpen(true)}
-                  title="New folder (Shift+F)"
-                  data-testid="new-folder-btn"
-                >
-                  <Icon name="plus" />
-                  New folder
-                </button>
-              )}
-              <label className="button primary-button upload-button">
-                <Icon name="upload" />
-                Upload
-                <input
-                  type="file"
-                  multiple
-                  className="visually-hidden"
-                  accept={
-                    config.type === 'photo'
-                      ? 'image/*'
-                      : config.type === 'video'
-                        ? 'video/*'
-                        : undefined
-                  }
-                  onChange={(event) => {
-                    uploadFiles(Array.from(event.target.files ?? []));
-                    event.target.value = '';
-                  }}
-                  data-testid="upload-input"
-                />
-              </label>
-              {folderMode && (
-                <label
-                  className="button upload-button"
-                  title="Upload a folder, with everything in it"
-                >
-                  <Icon name="folder" />
-                  Upload folder
+      {config.header ?? (
+        <PageHeader
+          title={config.title}
+          subtitle={subtitle}
+          controls={
+            canUpload && (
+              <>
+                {folderMode && !q && (
+                  <button
+                    type="button"
+                    className="button"
+                    onClick={() => setNewFolderOpen(true)}
+                    title="New folder (Shift+F)"
+                    data-testid="new-folder-btn"
+                  >
+                    <Icon name="plus" />
+                    New folder
+                  </button>
+                )}
+                <label className="button primary-button upload-button">
+                  <Icon name="upload" />
+                  Upload
                   <input
                     type="file"
                     multiple
                     className="visually-hidden"
-                    // A folder picker: each file comes with its path inside it.
-                    {...{ webkitdirectory: '', directory: '' }}
+                    accept={
+                      config.type === 'photo'
+                        ? 'image/*'
+                        : config.type === 'video'
+                          ? 'video/*'
+                          : undefined
+                    }
                     onChange={(event) => {
-                      uploadFiles(entriesFromFiles(Array.from(event.target.files ?? [])));
+                      uploadFiles(Array.from(event.target.files ?? []));
                       event.target.value = '';
                     }}
-                    data-testid="upload-folder-input"
+                    data-testid="upload-input"
                   />
                 </label>
-              )}
-            </>
-          )
-        }
-      />
+                {folderMode && (
+                  <label
+                    className="button upload-button"
+                    title="Upload a folder, with everything in it"
+                  >
+                    <Icon name="folder" />
+                    Upload folder
+                    <input
+                      type="file"
+                      multiple
+                      className="visually-hidden"
+                      // A folder picker: each file comes with its path inside it.
+                      {...{ webkitdirectory: '', directory: '' }}
+                      onChange={(event) => {
+                        uploadFiles(entriesFromFiles(Array.from(event.target.files ?? [])));
+                        event.target.value = '';
+                      }}
+                      data-testid="upload-folder-input"
+                    />
+                  </label>
+                )}
+              </>
+            )
+          }
+        />
+      )}
 
       {!merged && offline && <LibraryOfflineNotice library={library} />}
 
@@ -849,7 +870,7 @@ function MediaBrowser({
                 Timeline
               </button>
             )}
-            {!listing.searching && (
+            {!listing.ranked && (
               <select
                 aria-label="Sort by"
                 value={sortValue}
@@ -913,7 +934,7 @@ function MediaBrowser({
         </div>
       )}
 
-      {nothingHere && !listing.searching && (
+      {nothingHere && !noMatches && (
         <EmptyState
           title={config.emptyTitle}
           testId="browser-empty"
@@ -923,7 +944,7 @@ function MediaBrowser({
         </EmptyState>
       )}
 
-      {nothingHere && listing.searching && (
+      {nothingHere && noMatches && (
         <EmptyState title="No matches" testId="search-empty" icon="search">
           <p>
             {q ? <>Nothing in this library matches “{q}”</> : 'Nothing matches'}
@@ -952,7 +973,7 @@ function MediaBrowser({
               folderHandlers={folderHandlers}
               selection={selection}
               showLocation={listing.searching}
-              sort={listing.searching ? undefined : { sort, order }}
+              sort={listing.ranked ? undefined : { sort, order }}
               onSort={(s, o) => setSortValue(`${s}:${o}`)}
               onMenu={openMenu}
             />

@@ -29,7 +29,8 @@ surface for.
 | `/search`          | Search results                            | `?q=`, `?type=`, `?person=`, `?album=`, `?tag=`                                     |
 | `/albums`, `/albums/:id` | Albums                              | Cover grid; one album with rename, cover, add/remove                                |
 | `/memories`, `/memories/:id` | Memories                         | Notebook editor (text + image blocks, live Markdown, layouts, slideshow, media picker, image editor, Preview); code in `src/memories/`, see [memories.md](memories.md) |
-| `/people`          | People                                    | Round face portraits, naming, merging, face tools menu                               |
+| `/people`          | People                                    | Round face portraits, naming, multi-select, face tools menu; list kept between visits                                                                                   |
+| `/people/:personId` | One person                             | Their photos with sort, filters, timeline and selection; rename, merge, manage faces |
 | `/tags`            | Tags                                      | `tags` CRUD and the per-tag file grid                                                |
 | `/favorites`       | Favorites                                 | `/favorites`; per-user                                                               |
 | `/trash`           | Trash                                     | Restore, delete forever, empty trash — bulk                                          |

@@ -71,6 +71,49 @@
   color: var(--color-text-secondary);
 }
 
+/* Choosing people: a check on the portrait, shown on hover and throughout
+   while anyone is selected. */
+.person-check {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  color: transparent;
+  background: var(--color-surface-elevated);
+  border: 2px solid var(--color-text-secondary);
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  opacity: 0;
+}
+
+/* A larger invisible hit area around the small circle. */
+.person-check::after {
+  content: '';
+  position: absolute;
+  inset: -8px;
+}
+
+.person-card:hover .person-check,
+.person-check:focus-visible,
+.person-card.is-selecting .person-check {
+  opacity: 1;
+}
+
+.person-card.is-selected .person-check {
+  color: var(--color-on-primary);
+  background: var(--color-primary-strong);
+  border-color: var(--color-primary-ink);
+}
+
+.person-card.is-selected .person-face {
+  outline: 3px solid var(--color-primary);
+  outline-offset: 3px;
+}
+
 /* The options button sits on the face's corner and appears on hover. */
 .person-options {
   position: absolute;
@@ -88,6 +131,7 @@
 }
 
 @media (hover: none) {
+  .person-check,
   .person-options {
     opacity: 1;
   }
@@ -96,108 +140,6 @@
 .person-skeleton {
   aspect-ratio: 1;
   border-radius: 50%;
-}
-
-/* ------------------------------ faces -------------------------------- */
-
-.face-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
-  gap: var(--space-4);
-}
-
-.face-tile {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-2);
-  margin: 0;
-}
-
-.face-tile img {
-  width: 96px;
-  height: 96px;
-  object-fit: cover;
-  background: var(--color-fill-subtle);
-  border-radius: 50%;
-}
-
-/* Choosing several faces: the picture is the hit area, the box shows state. */
-.face-pick {
-  position: relative;
-  display: block;
-  cursor: pointer;
-  border-radius: 50%;
-}
-
-.face-tile.is-selected .face-pick img {
-  outline: 3px solid var(--color-primary);
-  outline-offset: 2px;
-}
-
-.face-check {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 20px;
-  height: 20px;
-  margin: 0;
-  accent-color: var(--color-primary);
-  cursor: pointer;
-}
-
-.face-selection-bar {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin-block: var(--space-3);
-  padding: var(--space-2) var(--space-3);
-  background: var(--color-surface);
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--radius-md, 8px);
-}
-
-.face-selection-bar.is-active {
-  border-color: var(--color-primary);
-}
-
-.face-selection-count {
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-sm);
-}
-
-.face-selection-bar.is-active .face-selection-count {
-  color: var(--color-text);
-  font-weight: 600;
-}
-
-.face-selection-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.face-selection-actions select {
-  font-size: var(--font-size-sm);
-}
-
-.face-tile figcaption {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: var(--space-1);
-  width: 100%;
-}
-
-.face-tile select {
-  width: 100%;
-  font-size: var(--font-size-sm);
 }
 
 .people-notice {
@@ -213,14 +155,6 @@
   outline: 3px solid var(--primary);
   outline-offset: 3px;
   transform: scale(1.06);
-}
-
-.checkbox-row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin: var(--space-3) 0 var(--space-1);
-  cursor: pointer;
 }
 
 .people-more {

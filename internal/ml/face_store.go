@@ -222,10 +222,12 @@ func (s *FaceStore) FaceByID(ctx context.Context, id string) (*FaceRecord, error
 // their image's relative path (used to render crops). Faces in a photo with
 // more than crowdLimit faces (0: no limit) are left out: they are kept only
 // to be matched to people already known, never offered as someone new.
+// Descriptors are not loaded: this only lists faces, and on a large library
+// they are most of what there is to read.
 func (s *FaceStore) FacesUnassigned(ctx context.Context, crowdLimit int) ([]FaceRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT fa.id, fa.file_id, fa.provider, fa.version, fa.x, fa.y, fa.width,
-		       fa.height, fa.confidence, fa.descriptor, fa.created_at, fa.updated_at,
+		       fa.height, fa.confidence, fa.created_at, fa.updated_at,
 		       f.rel_path
 		FROM faces fa
 		JOIN indexed_files f ON f.id = fa.file_id
@@ -239,8 +241,19 @@ func (s *FaceStore) FacesUnassigned(ctx context.Context, crowdLimit int) ([]Face
 
 	var out []FaceRecord
 	for rows.Next() {
-		f, err := scanFaceFull(rows)
-		if err != nil {
+		var (
+			f                FaceRecord
+			created, updated string
+		)
+		if err := rows.Scan(&f.ID, &f.FileID, &f.Provider, &f.Version,
+			&f.Box.X, &f.Box.Y, &f.Box.Width, &f.Box.Height, &f.Box.Confidence,
+			&created, &updated, &f.RelPath); err != nil {
+			return nil, fmt.Errorf("scan unassigned face: %w", err)
+		}
+		if err := parseTime(created, &f.CreatedAt); err != nil {
+			return nil, err
+		}
+		if err := parseTime(updated, &f.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -471,16 +484,32 @@ func (s *FaceStore) Merge(ctx context.Context, keepID, sourceID string) error {
 // same", so those faces become "manual": trusted evidence that later grouping
 // compares new faces against, and that automatic passes never undo.
 func (s *FaceStore) MergeAs(ctx context.Context, keepID, sourceID, by string) error {
-	return retryBusy(ctx, func() error { return s.mergeAsOnce(ctx, keepID, sourceID, by) })
+	return s.MergePeopleAs(ctx, keepID, []string{sourceID}, by)
 }
 
-func (s *FaceStore) mergeAsOnce(ctx context.Context, keepID, sourceID, by string) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("merge begin: %w", err)
-	}
-	defer func() { _ = tx.Rollback() }()
+// MergePeopleAs is MergeAs for several sources in one transaction: all of them
+// are folded into keep, or none. A source equal to keep is ignored.
+func (s *FaceStore) MergePeopleAs(ctx context.Context, keepID string, sourceIDs []string, by string) error {
+	return retryBusy(ctx, func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("merge begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, sourceID := range sourceIDs {
+			if sourceID == keepID {
+				continue
+			}
+			if err := mergeTx(ctx, tx, keepID, sourceID, by); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+}
 
+// mergeTx folds one person into keepID inside tx.
+func mergeTx(ctx context.Context, tx *sql.Tx, keepID, sourceID, by string) error {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT face_id, assigned_by FROM person_faces WHERE person_id = ?`, sourceID)
 	if err != nil {
@@ -553,7 +582,7 @@ func (s *FaceStore) mergeAsOnce(ctx context.Context, keepID, sourceID, by string
 	if _, err := tx.ExecContext(ctx, `DELETE FROM people WHERE id = ?`, sourceID); err != nil {
 		return fmt.Errorf("merge delete source: %w", err)
 	}
-	return tx.Commit()
+	return nil
 }
 
 // AssignPerson assigns a face to a person. A face belongs to at most one
@@ -848,6 +877,40 @@ func (s *FaceStore) deletePersonAndFacesOnce(ctx context.Context, personID strin
 		return 0, err
 	}
 	return int(n), tx.Commit()
+}
+
+// DeletePeople removes several people in one transaction, with every face
+// assigned to them when withFaces is set (otherwise the faces go back to the
+// pool). People already gone are skipped. Returns how many people and faces
+// were removed.
+func (s *FaceStore) DeletePeople(ctx context.Context, personIDs []string, withFaces bool) (people, faces int, err error) {
+	err = retryBusy(ctx, func() error {
+		people, faces = 0, 0
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("delete people begin: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		for _, id := range personIDs {
+			if withFaces {
+				res, err := tx.ExecContext(ctx, `
+					DELETE FROM faces WHERE id IN (SELECT face_id FROM person_faces WHERE person_id = ?)`, id)
+				if err != nil {
+					return fmt.Errorf("delete people faces: %w", err)
+				}
+				n, _ := res.RowsAffected()
+				faces += int(n)
+			}
+			res, err := tx.ExecContext(ctx, `DELETE FROM people WHERE id = ?`, id)
+			if err != nil {
+				return fmt.Errorf("delete people: %w", err)
+			}
+			n, _ := res.RowsAffected()
+			people += int(n)
+		}
+		return tx.Commit()
+	})
+	return people, faces, err
 }
 
 // tidyPeopleTx keeps each person's cover on one of their own faces (the

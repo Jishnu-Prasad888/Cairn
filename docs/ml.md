@@ -288,7 +288,7 @@ Flatten/Gemm) can be used instead. Cairn never downloads it by itself.
 Faces and people endpoints are admin-gated for passes/purge and follow
 permission capabilities for the rest:
 
-- `GET /api/v1/libraries/{id}/ml/faces` — face status (provider, faces/people/unassigned counts).
+- `GET /api/v1/libraries/{id}/ml/faces` — face status (provider, faces/people/unassigned counts). `?brief=1` answers only whether faces are on and how far a running pass is, with the counts at 0; it reads no database, so use it for polling.
 - `POST /api/v1/libraries/{id}/ml/faces/pass` — enqueue a detection pass.
 - `POST /api/v1/libraries/{id}/ml/faces/cluster` — enqueue a clustering pass.
 - `POST /api/v1/libraries/{id}/ml/faces/purge` — delete all faces and assignments (names survive).
@@ -300,7 +300,8 @@ permission capabilities for the rest:
 - `GET /api/v1/libraries/{id}/people/{personID}` — person detail with faces.
 - `POST /api/v1/libraries/{id}/people/{personID}/rename` — rename.
 - `POST /api/v1/libraries/{id}/people/{personID}/cover` — set the cover face.
-- `POST /api/v1/libraries/{id}/people/{personID}/merge` — merge another person's faces in.
+- `POST /api/v1/libraries/{id}/people/{personID}/merge` — merge another person's faces in (`source_person_id`), or several people's at once (`source_person_ids`).
+- `POST /api/v1/libraries/{id}/people/delete` — delete several people (`person_ids`), with their faces when `delete_faces` is true.
 - `DELETE /api/v1/libraries/{id}/people/{personID}` — delete a person (faces become unassigned).
 - `POST/DELETE /api/v1/libraries/{id}/people/{personID}/faces/{faceID}` — assign / unassign a face.
 

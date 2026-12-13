@@ -49,6 +49,8 @@ func (s *Server) openSearchStore(
 //	max_size – maximum file size in bytes
 //	from    – RFC3339 date lower bound on mod_time
 //	to      – RFC3339 date upper bound on mod_time
+//	sort    – name, size, or mod_time; ignored with q (relevance order)
+//	order   – asc or desc
 //	cursor  – pagination cursor (rank|file_id for text search, file_id otherwise)
 //	limit   – page size (default 50, max 200)
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request, u *auth.User) {
@@ -108,6 +110,8 @@ func parseSearchQuery(r *http.Request) search.SearchQuery {
 		Tag:        q.Get("tag"),
 		Tags:       q["tags"],
 		TagsAll:    q.Get("tags_match") == "all",
+		Sort:       media.SortField(q.Get("sort")),
+		Order:      media.SortOrder(q.Get("order")),
 		Cursor:     q.Get("cursor"),
 	}
 	if alb := q.Get("album"); alb != "" {

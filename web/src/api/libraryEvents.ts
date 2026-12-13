@@ -11,9 +11,13 @@
 
 import { useEffect, useState } from 'react';
 
+import { peopleChanged } from './peopleCache';
+
 const EVENT = 'cairn:library-changed';
 
 export function notifyLibraryChanged(libraryId: string) {
+  // New photos bring new faces, also while the People page is not open.
+  peopleChanged(libraryId);
   window.dispatchEvent(new CustomEvent(EVENT, { detail: { libraryId } }));
 }
 

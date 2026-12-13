@@ -331,7 +331,7 @@ function Home({ library }: { library: Library }) {
           <ul className="home-people" data-testid="home-people">
             {data.people.map((person) => (
               <li key={person.id}>
-                <Link to={`/search?person=${person.id}`} className="home-person">
+                <Link to={`/people/${person.id}`} className="home-person">
                   <span className="home-person-face">
                     {person.cover_face_id ? (
                       <img

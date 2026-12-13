@@ -6,8 +6,9 @@
 
 import type { ReactNode } from 'react';
 
-import { faceImageUrl } from '../api/queries';
+import { faceImageUrl } from '../../api/queries';
 import type { FaceSelection } from './faceSelectionState';
+import './people.css';
 
 interface FaceTileProps {
   libraryId: string;

@@ -44,7 +44,7 @@ export interface MediaActionOptions {
   /** Page-specific selection actions, shown before the standard ones. */
   extra?: SelectionAction[];
   /** Page-specific items for a single file's menu. */
-  extraMenu?: (file: FileSummary) => MenuItem[];
+  extraMenu?: ((file: FileSummary) => MenuItem[]) | undefined;
   /** "Show in folder" target, when the page is not already the folder view. */
   onShowInFolder?: ((file: FileSummary) => void) | undefined;
 }

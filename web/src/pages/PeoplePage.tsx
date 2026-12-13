@@ -19,31 +19,28 @@ import { ApiError } from '../api/client';
 import { waitForFacePasses } from '../api/facePasses';
 import { useLibraryGate } from '../api/libraries';
 import { mlWorthAsking } from '../api/mlSwitch';
+import { PEOPLE_CACHE, type PeopleData } from '../api/peopleCache';
 import { useLibraryResource } from '../api/resources';
 import {
-  assignFace,
   clusterFaces,
-  createPerson,
-  deleteFace,
-  assignFaces,
-  deleteFaces as deleteManyFaces,
-  deletePerson,
   faceImageUrl,
+  getFaceRunStatus,
   getFaceStatus,
-  getPerson,
   listPeople,
   listUnassignedFaces,
-  mergePeople,
   purgeFaces,
-  renamePerson,
   runFacePass,
-  setPersonCover,
-  unassignFace,
-  unassignFaces,
 } from '../api/queries';
 import type { FaceStatus, FaceSummary, Person } from '../api/types';
-import { ConfirmDialog, Dialog, PromptDialog } from '../components/Dialog';
+import { ConfirmDialog } from '../components/Dialog';
 import { FacePassProgress } from '../components/FacePassProgress';
+import { SelectionToolbar } from '../components/media/SelectionToolbar';
+import { useScrollMemory } from '../components/media/useScrollMemory';
+import { FacePersonPicker } from '../components/people/FacePersonPicker';
+import { PersonFacesDialog } from '../components/people/PersonFacesDialog';
+import { FaceSelectionBar, FaceTile } from '../components/people/faceSelection';
+import { useFaceSelection } from '../components/people/faceSelectionState';
+import { type PeopleEdits, usePeopleEdits } from '../components/people/usePeopleEdits';
 import { forgetPeopleIndex } from '../components/PersonMentions';
 import {
   EmptyState,
@@ -56,21 +53,10 @@ import {
 import { Icon } from '../components/ui/Icon';
 import { Menu, useMenuButton } from '../components/ui/Menu';
 import { useToast } from '../components/ui/Toast';
-import { FaceSelectionBar, FaceTile } from './faceSelection';
-import { useFaceSelection } from './faceSelectionState';
 import './PeoplePage.css';
 
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-/** Everything the page renders, fetched together so the counts agree. */
-interface PeopleData {
-  status: FaceStatus;
-  people: Person[];
-  unassigned: FaceSummary[];
-  /** Set when the server build has no face routes at all. */
-  unsupported: boolean;
 }
 
 async function loadPeople(libraryId: string): Promise<PeopleData> {
@@ -93,7 +79,8 @@ async function loadPeople(libraryId: string): Promise<PeopleData> {
     };
   }
   try {
-    status = await getFaceStatus(libraryId);
+    // Without the counts: the lists below say how many there are.
+    status = await getFaceRunStatus(libraryId);
   } catch (e: unknown) {
     // 503 = ML compiled in but disabled; 404 = this build has no face
     // routes. Both mean "there is nothing to show", not "something broke".
@@ -129,10 +116,12 @@ async function loadPeople(libraryId: string): Promise<PeopleData> {
     listUnassignedFaces(libraryId).catch(() => ({ faces: [] as FaceSummary[] })),
   ]);
 
+  const people = peopleResp.people ?? [];
+  const unassigned = facesResp.faces ?? [];
   return {
-    status,
-    people: peopleResp.people ?? [],
-    unassigned: facesResp.faces ?? [],
+    status: { ...status, people: people.length, unassigned: unassigned.length },
+    people,
+    unassigned,
     unsupported: false,
   };
 }
@@ -145,148 +134,49 @@ const dragging: { current: string | null } = { current: null };
 interface PersonCardProps {
   libraryId: string;
   person: Person;
-  expanded: boolean;
-  onToggle: () => void;
-  onRename: () => void;
-  onMerge: () => void;
-  /** Another person's card was dropped on this one. */
-  onDropPerson: (sourceId: string) => void;
-  onDelete: () => void;
-  onUnassign: (faceId: string) => void;
-  onSetCover: (faceId: string) => void;
   /** Everyone, for the "Move to…" choice on each face. */
   people: Person[];
-  onMove: (faceId: string, personId: string) => void;
-  /** Start a new person from these faces. */
-  onMoveToNew: (faceIds: string[]) => void;
-  onDeleteFace: (faceId: string) => void;
-  /** Faces just deleted or moved away here, hidden until the next reload. */
-  gone: ReadonlySet<string>;
-  bulkBusy: boolean;
-  onBulkMove: (faceIds: string[], personId: string) => void;
-  onBulkUnassign: (faceIds: string[]) => void;
-  onBulkDelete: (faceIds: string[]) => void;
+  /** Their faces are open for correcting. */
+  expanded: boolean;
+  onToggle: () => void;
+  /** People are being chosen: a click selects instead of opening. */
+  selecting: boolean;
+  selected: boolean;
+  onSelect: (range: boolean) => void;
+  /** Another person's card was dropped on this one. */
+  onDropPerson: (sourceId: string) => void;
+  edits: PeopleEdits;
 }
 
 /** How many unplaced faces "Who is this?" shows at a time. */
 const FACES_PAGE = 60;
 
-/** Option value of the picker entry that starts a new person. */
-const NEW_PERSON = '__new__';
-
-interface FacePersonPickerProps {
-  people: Person[];
-  /** The person the face belongs to now, left out of the choices. */
-  currentId?: string;
-  placeholder: string;
-  onPick: (personId: string) => void;
-  onNewPerson: () => void;
-}
-
-/** Choose who a face is: someone already known, or a new person. */
-function FacePersonPicker({
-  people,
-  currentId,
-  placeholder,
-  onPick,
-  onNewPerson,
-}: FacePersonPickerProps) {
-  const choices = people.filter((p) => p.id !== currentId);
-  return (
-    <select
-      aria-label={placeholder}
-      value=""
-      onChange={(event) => {
-        const value = event.target.value;
-        if (value === NEW_PERSON) onNewPerson();
-        else if (value) onPick(value);
-      }}
-    >
-      <option value="">{placeholder}</option>
-      {choices.map((person) => (
-        <option key={person.id} value={person.id}>
-          {person.name || 'Unnamed person'}
-        </option>
-      ))}
-      <option value={NEW_PERSON}>New person…</option>
-    </select>
-  );
-}
-
 function PersonCard({
   libraryId,
   person,
+  people,
   expanded,
   onToggle,
-  onRename,
-  onMerge,
+  selecting,
+  selected,
+  onSelect,
   onDropPerson,
-  onDelete,
-  onUnassign,
-  onSetCover,
-  people,
-  onMove,
-  onMoveToNew,
-  onDeleteFace,
-  gone,
-  bulkBusy,
-  onBulkMove,
-  onBulkUnassign,
-  onBulkDelete,
+  edits,
 }: PersonCardProps) {
   const [dropActive, setDropActive] = useState(false);
-  // A person's faces are only fetched when their card is open, so a library with
-  // thousands of people does not fetch thousands of image lists. The result is
-  // tagged with the person it belongs to, which keeps a re-opened card from
-  // re-fetching and lets the render derive loading/error from a comparison
-  // instead of a flag flipped around the request.
-  const [request, setRequest] = useState<
-    { key: string; faces: FaceSummary[] } | { key: string; error: string } | null
-  >(null);
-
-  const personId = person.id;
-  // Keyed on the face count too, so moving a face in or out re-reads the list.
-  const requestKey = `${personId}:${person.face_count}`;
-  const settled = request?.key === requestKey ? request : null;
-  const needsFetch = expanded && settled === null;
-
-  useEffect(() => {
-    if (!needsFetch) return;
-    let cancelled = false;
-    getPerson(libraryId, personId)
-      .then((resp) => {
-        if (!cancelled) setRequest({ key: requestKey, faces: resp.faces ?? [] });
-      })
-      .catch((e: unknown) => {
-        if (!cancelled) setRequest({ key: requestKey, error: message(e) });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [libraryId, needsFetch, personId, requestKey]);
-
   const menu = useMenuButton();
-  // While the list is read again (after a face moved or was deleted), the
-  // faces already shown stay, minus the ones that just left.
-  const fetched = request !== null && 'faces' in request ? request.faces : null;
-  const faces = useMemo(
-    () => (fetched === null ? null : fetched.filter((f) => !gone.has(f.id))),
-    [fetched, gone],
-  );
-  const facesError = settled !== null && 'error' in settled ? settled.error : null;
-  const faceIds = useMemo(() => (faces ?? []).map((f) => f.id), [faces]);
-  const selection = useFaceSelection(faceIds);
-  const chosen = () => faceIds.filter((id) => selection.selected.has(id));
-  const close = () => {
-    selection.clear();
-    onToggle();
-  };
-
   const label = person.name || 'Unnamed person';
 
   return (
     <article
-      className={dropActive ? 'person-card is-drop-target' : 'person-card'}
+      className={[
+        'person-card',
+        dropActive && 'is-drop-target',
+        selecting && 'is-selecting',
+        selected && 'is-selected',
+      ]
+        .filter(Boolean)
+        .join(' ')}
       data-testid={`person-${person.id}`}
       draggable
       onDragStart={(e) => {
@@ -314,7 +204,12 @@ function PersonCard({
       }}
     >
       <Link
-        to={`/search?person=${person.id}`}
+        to={`/people/${person.id}`}
+        onClick={(event) => {
+          if (!selecting) return;
+          event.preventDefault();
+          onSelect(event.shiftKey);
+        }}
         draggable={false}
         className="person-face"
         aria-label={`${label}, ${person.face_count} ${person.face_count === 1 ? 'photo' : 'photos'}`}
@@ -332,11 +227,25 @@ function PersonCard({
           </span>
         )}
       </Link>
+      <button
+        type="button"
+        className="person-check"
+        role="checkbox"
+        aria-checked={selected}
+        aria-label={`Select ${label}`}
+        onClick={(event) => onSelect(event.shiftKey)}
+      >
+        <Icon name="check" size={16} />
+      </button>
       <div className="person-meta">
         {person.name ? (
           <span className="person-name">{person.name}</span>
         ) : (
-          <button type="button" className="link-button person-name" onClick={onRename}>
+          <button
+            type="button"
+            className="link-button person-name"
+            onClick={() => edits.startRename(person)}
+          >
             Add a name
           </button>
         )}
@@ -362,107 +271,38 @@ function PersonCard({
           onClose={menu.close}
           items={[
             { id: 'faces', label: 'Manage faces', icon: 'person', onSelect: onToggle },
-            { id: 'rename', label: 'Rename', icon: 'edit', onSelect: onRename },
-            { id: 'merge', label: 'Merge into…', icon: 'people', onSelect: onMerge },
+            {
+              id: 'rename',
+              label: 'Rename',
+              icon: 'edit',
+              onSelect: () => edits.startRename(person),
+            },
+            {
+              id: 'merge',
+              label: 'Merge into…',
+              icon: 'people',
+              onSelect: () => edits.startMerge([person]),
+            },
             'separator',
-            { id: 'delete', label: 'Delete', icon: 'trash', danger: true, onSelect: onDelete },
+            {
+              id: 'delete',
+              label: 'Delete',
+              icon: 'trash',
+              danger: true,
+              onSelect: () => edits.startDelete([person]),
+            },
           ]}
         />
       )}
 
-      <Dialog
+      <PersonFacesDialog
+        libraryId={libraryId}
+        person={person}
+        people={people}
         open={expanded}
-        title={`Faces of ${label}`}
-        onClose={close}
-        size="medium"
-        testId={`person-faces-${person.id}`}
-      >
-        {faces === null && facesError === null && <LoadingState label="Loading faces…" />}
-        {facesError && (
-          <p className="error-text" role="alert">
-            {facesError}
-          </p>
-        )}
-        {faces !== null && faces.length === 0 && <p className="muted">No faces yet.</p>}
-        {faces !== null && faces.length > 0 && (
-          <FaceSelectionBar
-            selection={selection}
-            shown={faceIds}
-            all={faceIds}
-            busy={bulkBusy}
-            testId={`person-face-selection-${person.id}`}
-          >
-            <FacePersonPicker
-              people={people}
-              currentId={person.id}
-              placeholder="Move selected to…"
-              onPick={(to) => onBulkMove(chosen(), to)}
-              onNewPerson={() => onMoveToNew(chosen())}
-            />
-            <button
-              type="button"
-              className="button button-sm"
-              onClick={() => onBulkUnassign(chosen())}
-              disabled={bulkBusy}
-            >
-              Not {label}
-            </button>
-            <button
-              type="button"
-              className="button danger-button button-sm"
-              onClick={() => onBulkDelete(chosen())}
-              disabled={bulkBusy}
-              data-testid="person-faces-delete-selected"
-            >
-              Delete {selection.selected.size.toLocaleString()}
-            </button>
-          </FaceSelectionBar>
-        )}
-        {faces !== null && faces.length > 0 && (
-          <div className="face-grid">
-            {faces.map((face) => (
-              <FaceTile
-                key={face.id}
-                libraryId={libraryId}
-                faceId={face.id}
-                selected={selection.selected.has(face.id)}
-                onToggle={(range) => selection.toggle(face.id, range)}
-              >
-                <button
-                  type="button"
-                  className="button button-sm"
-                  onClick={() => onSetCover(face.id)}
-                  disabled={person.cover_face_id === face.id}
-                >
-                  {person.cover_face_id === face.id ? 'Cover' : 'Set cover'}
-                </button>
-                <FacePersonPicker
-                  people={people}
-                  currentId={person.id}
-                  placeholder="Move to…"
-                  onPick={(to) => onMove(face.id, to)}
-                  onNewPerson={() => onMoveToNew([face.id])}
-                />
-                <button
-                  type="button"
-                  className="button ghost-button button-sm"
-                  onClick={() => onUnassign(face.id)}
-                >
-                  Not {label}
-                </button>
-                <button
-                  type="button"
-                  className="button ghost-button button-sm"
-                  onClick={() => onDeleteFace(face.id)}
-                  title="Delete this face. Cairn will not suggest it again; the photo is kept."
-                >
-                  Delete face
-                </button>
-              </FaceTile>
-            ))}
-          </div>
-        )}
-      </Dialog>
+        onClose={onToggle}
+        edits={edits}
+      />
     </article>
   );
 }
@@ -474,31 +314,18 @@ export default function PeoplePage() {
 
   const selected = searchParams.get('person');
 
-  const data = useLibraryResource<PeopleData>(loadPeople);
+  const data = useLibraryResource<PeopleData>(
+    loadPeople,
+    [],
+    true,
+    // Kept across visits: coming back from a person shows everybody at once.
+    PEOPLE_CACHE,
+  );
 
   const [expanded, setExpanded] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const toast = useToast();
-
-  const [renaming, setRenaming] = useState<Person | null>(null);
-  const [renamingBusy, setRenamingBusy] = useState(false);
-  const [renamingError, setRenamingError] = useState<string | null>(null);
-
-  const [merging, setMerging] = useState<Person | null>(null);
-  const [mergeTarget, setMergeTarget] = useState('');
-  const [mergingBusy, setMergingBusy] = useState(false);
-  const [mergingError, setMergingError] = useState<string | null>(null);
-
-  // A card dropped on another: ask once, then merge into the one it landed on.
-  const [dropMerge, setDropMerge] = useState<{ source: Person; target: Person } | null>(null);
-
-  const [deleting, setDeleting] = useState<Person | null>(null);
-  const [deletingBusy, setDeletingBusy] = useState(false);
-  const [deletingError, setDeletingError] = useState<string | null>(null);
-  // Deleting a group usually means "forget these faces"; without them gone,
-  // the next regroup would form the same group again.
-  const [deleteFaces, setDeleteFaces] = useState(true);
 
   const [purging, setPurging] = useState(false);
   const [purgingBusy, setPurgingBusy] = useState(false);
@@ -508,15 +335,45 @@ export default function PeoplePage() {
   const people = useMemo(() => data.data?.people ?? [], [data.data]);
   const libraryId = data.libraryId;
 
-  // Faces deleted or placed here vanish at once; the next answer from the
-  // server (which no longer has them where they were) takes over.
-  const [gone, setGone] = useState<ReadonlySet<string>>(() => new Set());
-  const [goneFor, setGoneFor] = useState<PeopleData | null>(null);
-  if (data.data !== goneFor) {
-    setGoneFor(data.data);
-    if (gone.size > 0) setGone(new Set());
-  }
-  const hide = (faceIds: readonly string[]) => setGone((prev) => new Set([...prev, ...faceIds]));
+  const edits = usePeopleEdits({
+    libraryId,
+    people,
+    snapshot: data.data,
+    reload: data.reload,
+    onMerged: () => stopSelecting(),
+    onDeleted: () => stopSelecting(),
+  });
+  const { gone } = edits;
+
+  // Choosing several people: a check on each portrait, or "Select" up top.
+  const peopleIds = useMemo(() => people.map((p) => p.id), [people]);
+  const picked = useFaceSelection(peopleIds);
+  const [selectMode, setSelectMode] = useState(false);
+  const selecting = selectMode || picked.selected.size > 0;
+  const pickedPeople = people.filter((p) => picked.selected.has(p.id));
+  const stopSelecting = () => {
+    setSelectMode(false);
+    picked.clear();
+  };
+  useEffect(() => {
+    if (!selecting) return;
+    const onKey = (event: KeyboardEvent) => {
+      const el = event.target;
+      if (event.defaultPrevented || document.querySelector('dialog[open], [role="dialog"]')) return;
+      if (el instanceof HTMLElement && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return;
+      if (event.key === 'Escape') {
+        stopSelecting();
+      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'a') {
+        event.preventDefault();
+        picked.select(peopleIds);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
+  // Coming back from a person's page lands where the grid was left.
+  useScrollMemory(libraryId ? `people|${libraryId}` : null, data.data !== null);
 
   const unassigned = useMemo(
     () => (data.data?.unassigned ?? []).filter((f) => !gone.has(f.id)),
@@ -524,10 +381,6 @@ export default function PeoplePage() {
   );
   const unassignedIds = useMemo(() => unassigned.map((f) => f.id), [unassigned]);
   const poolSelection = useFaceSelection(unassignedIds);
-
-  const [bulkBusy, setBulkBusy] = useState(false);
-  const [bulkDeleting, setBulkDeleting] = useState<string[] | null>(null);
-  const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
 
   // `?person=<id>` deep-links from the viewer's people panel and from search.
   // Following it is a state adjustment during render rather than an effect, so
@@ -540,11 +393,6 @@ export default function PeoplePage() {
   } else if (!deepLinked && prevDeepLink !== null) {
     setPrevDeepLink(null);
   }
-
-  const mergeOptions = useMemo(
-    () => (merging ? people.filter((p) => p.id !== merging.id) : []),
-    [merging, people],
-  );
 
   // A pass may already be running (after a scan, an upload, or a threshold
   // change): show it, and refresh once it is done.
@@ -561,7 +409,7 @@ export default function PeoplePage() {
     if (working === null || !libraryId) return;
     let live = true;
     const tick = () =>
-      getFaceStatus(libraryId).then(
+      getFaceRunStatus(libraryId).then(
         (st) => {
           if (live) setLiveStatus(st);
         },
@@ -595,6 +443,8 @@ export default function PeoplePage() {
     call(libraryId)
       // The pass runs on the server; wait for it rather than guessing.
       .then(() => waitForFacePasses(libraryId))
+      // Only for the message: it must not fail the pass that just finished.
+      .then(() => getFaceStatus(libraryId).catch(() => null))
       .then((status) => {
         data.reload();
         if (!status) return;
@@ -605,72 +455,6 @@ export default function PeoplePage() {
       })
       .catch((e: unknown) => setActionError(message(e)))
       .finally(() => setBusy(null));
-  };
-
-  const submitRename = (name: string) => {
-    if (!renaming || !libraryId) return;
-    setRenamingBusy(true);
-    setRenamingError(null);
-    renamePerson(libraryId, renaming.id, name)
-      .then(() => {
-        setRenaming(null);
-        data.reload();
-      })
-      .catch((e: unknown) => setRenamingError(message(e)))
-      .finally(() => setRenamingBusy(false));
-  };
-
-  const submitMerge = () => {
-    if (!merging || !mergeTarget || !libraryId) return;
-    setMergingBusy(true);
-    setMergingError(null);
-    // The URL is the survivor; the source is the person being absorbed.
-    mergePeople(libraryId, mergeTarget, merging.id)
-      .then(() => {
-        toast({ message: `Merged ${merging.name} into the person you chose.`, tone: 'success' });
-        setMerging(null);
-        setMergeTarget('');
-        data.reload();
-      })
-      .catch((e: unknown) => setMergingError(message(e)))
-      .finally(() => setMergingBusy(false));
-  };
-
-  const confirmDropMerge = () => {
-    if (!dropMerge || !libraryId) return;
-    const { source, target } = dropMerge;
-    setMergingBusy(true);
-    setMergingError(null);
-    mergePeople(libraryId, target.id, source.id)
-      .then((r) => {
-        const joined = r.consolidated ?? 0;
-        toast({
-          message:
-            `Merged ${source.name || 'the group'} into ${target.name || 'the group'}.` +
-            (joined > 0
-              ? ` ${joined} similar ${joined === 1 ? 'group was' : 'groups were'} joined too.`
-              : '') +
-            ' Cairn will use both when recognising them.',
-          tone: 'success',
-        });
-        setDropMerge(null);
-        data.reload();
-      })
-      .catch((e: unknown) => setMergingError(message(e)))
-      .finally(() => setMergingBusy(false));
-  };
-
-  const confirmDelete = () => {
-    if (!deleting || !libraryId) return;
-    setDeletingBusy(true);
-    setDeletingError(null);
-    deletePerson(libraryId, deleting.id, deleteFaces)
-      .then(() => {
-        setDeleting(null);
-        refreshAfterRegroup();
-      })
-      .catch((e: unknown) => setDeletingError(message(e)))
-      .finally(() => setDeletingBusy(false));
   };
 
   const confirmPurge = () => {
@@ -685,167 +469,6 @@ export default function PeoplePage() {
       })
       .catch((e: unknown) => setPurgingError(message(e)))
       .finally(() => setPurgingBusy(false));
-  };
-
-  // Hand edits make the server regroup in the background (so a new person is
-  // used for matching at once): show the edit now, and the regroup when done.
-  const refreshAfterRegroup = () => {
-    data.reload();
-    if (libraryId) void waitForFacePasses(libraryId).then(() => data.reload());
-  };
-
-  const removeFace = (faceId: string) => {
-    if (!libraryId) return;
-    setActionError(null);
-    deleteFace(libraryId, faceId)
-      .then(() => {
-        hide([faceId]);
-        toast({ message: 'Face deleted. The photo itself is kept.', tone: 'success' });
-        data.reload();
-      })
-      .catch((e: unknown) => setActionError(message(e)));
-  };
-
-  const unassign = (personId: string, faceId: string) => {
-    if (!libraryId) return;
-    setActionError(null);
-    unassignFace(libraryId, personId, faceId)
-      .then(() => {
-        hide([faceId]);
-        data.reload();
-      })
-      .catch((e: unknown) => setActionError(message(e)));
-  };
-
-  const setCover = (personId: string, faceId: string) => {
-    if (!libraryId) return;
-    setActionError(null);
-    setPersonCover(libraryId, personId, faceId)
-      .then(data.reload)
-      .catch((e: unknown) => setActionError(message(e)));
-  };
-
-  const assign = (faceId: string, personId: string) => {
-    if (!libraryId) return;
-    setActionError(null);
-    assignFace(libraryId, personId, faceId)
-      .then(() => {
-        hide([faceId]);
-        refreshAfterRegroup();
-      })
-      .catch((e: unknown) => setActionError(message(e)));
-  };
-
-  const personName = (personId: string) =>
-    people.find((p) => p.id === personId)?.name || 'the person you chose';
-  const facesLabel = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'face' : 'faces'}`;
-
-  // Several faces at once: one request moves them all, or none of them.
-  const bulkMove = (faceIds: string[], move: () => Promise<unknown>, done: string) => {
-    if (!libraryId || faceIds.length === 0) return;
-    setBulkBusy(true);
-    setActionError(null);
-    move()
-      .then(() => {
-        hide(faceIds);
-        toast({ message: done, tone: 'success' });
-        refreshAfterRegroup();
-      })
-      .catch((e: unknown) => {
-        toast({
-          message: `Could not move ${facesLabel(faceIds.length)}: ${message(e)}`,
-          tone: 'error',
-        });
-        data.reload();
-      })
-      .finally(() => setBulkBusy(false));
-  };
-
-  const bulkAssign = (faceIds: string[], personId: string) =>
-    bulkMove(
-      faceIds,
-      () => assignFaces(libraryId, personId, faceIds),
-      `Moved ${facesLabel(faceIds.length)} to ${personName(personId)}.`,
-    );
-
-  const bulkUnassign = (personId: string, faceIds: string[]) =>
-    bulkMove(
-      faceIds,
-      () => unassignFaces(libraryId, personId, faceIds),
-      `${facesLabel(faceIds.length)} taken off ${personName(personId)}.`,
-    );
-
-  const startBulkDelete = (faceIds: string[]) => {
-    if (faceIds.length === 0) return;
-    setBulkDeleteError(null);
-    setBulkDeleting(faceIds);
-  };
-
-  const confirmBulkDelete = () => {
-    if (!bulkDeleting || !libraryId) return;
-    const faceIds = bulkDeleting;
-    setBulkBusy(true);
-    setBulkDeleteError(null);
-    deleteManyFaces(libraryId, faceIds)
-      .then((n) => {
-        hide(faceIds);
-        setBulkDeleting(null);
-        toast({
-          message: `Deleted ${facesLabel(n)}. The photos themselves are kept.`,
-          tone: 'success',
-        });
-        data.reload();
-      })
-      .catch((e: unknown) => setBulkDeleteError(message(e)))
-      .finally(() => setBulkBusy(false));
-  };
-
-  // "New person…" on a face: ask for a name, create them, and place the face.
-  const [naming, setNaming] = useState<string[] | null>(null);
-  // The person made for `naming`, so trying again after a failed move does
-  // not create them twice.
-  const [namedPerson, setNamedPerson] = useState<string | null>(null);
-  const [namingBusy, setNamingBusy] = useState(false);
-  const [namingError, setNamingError] = useState<string | null>(null);
-
-  const startNewPerson = (faceIds: string[]) => {
-    if (faceIds.length === 0) return;
-    setNamingError(null);
-    setNamedPerson(null);
-    setNaming(faceIds);
-  };
-
-  const submitNewPerson = (name: string) => {
-    const faceIds = naming;
-    const trimmed = name.trim();
-    if (!faceIds || !libraryId) return;
-    if (!trimmed) {
-      setNamingError('Enter a name.');
-      return;
-    }
-    setNamingBusy(true);
-    setNamingError(null);
-    const person =
-      namedPerson !== null
-        ? Promise.resolve(namedPerson)
-        : createPerson(libraryId, trimmed).then((resp) => {
-            setNamedPerson(resp.person.id);
-            return resp.person.id;
-          });
-    person
-      .then((personId) => assignFaces(libraryId, personId, faceIds))
-      .then(() => {
-        hide(faceIds);
-        setNaming(null);
-        setNamedPerson(null);
-        toast({
-          message: `Added ${trimmed}. Cairn is looking for them in your other photos.`,
-          tone: 'success',
-        });
-        refreshAfterRegroup();
-      })
-      .catch((e: unknown) => setNamingError(message(e)))
-      .finally(() => setNamingBusy(false));
   };
 
   if (gate.kind === 'loading') {
@@ -863,13 +486,26 @@ export default function PeoplePage() {
         data.data?.status?.enabled ? (
           <span data-testid="people-stats">
             {data.data.status.people} {data.data.status.people === 1 ? 'person' : 'people'}
-            {data.data.status.unassigned > 0 && ` · ${data.data.status.unassigned} faces to review`}
+            {data.data.status.unassigned > 0 &&
+              ` · ${data.data.status.unassigned} ${data.data.status.unassigned === 1 ? 'face' : 'faces'} to review`}
           </span>
         ) : undefined
       }
       controls={
         data.data?.status?.enabled && (
           <>
+            {people.length > 0 && (
+              <button
+                type="button"
+                className={selecting ? 'button active' : 'button'}
+                aria-pressed={selecting}
+                onClick={() => (selecting ? stopSelecting() : setSelectMode(true))}
+                data-testid="select-people"
+              >
+                <Icon name="select-all" />
+                Select
+              </button>
+            )}
             <button
               type="button"
               className="button"
@@ -953,14 +589,49 @@ export default function PeoplePage() {
 
   return (
     <main className="page people-page">
+      {selecting && (
+        <SelectionToolbar
+          count={picked.selected.size}
+          total={people.length}
+          onClear={stopSelecting}
+          onSelectAll={() => picked.select(peopleIds)}
+          onDeleteKey={() => edits.startDelete(pickedPeople)}
+          actions={[
+            {
+              id: 'merge',
+              label: 'Merge',
+              icon: 'people',
+              disabled: pickedPeople.length < 2,
+              onClick: () => edits.startMerge(pickedPeople),
+              testId: 'people-merge-selected',
+            },
+            {
+              id: 'rename',
+              label: 'Rename',
+              icon: 'edit',
+              disabled: pickedPeople.length !== 1,
+              onClick: () => edits.startRename(pickedPeople[0]!),
+            },
+            {
+              id: 'delete',
+              label: 'Delete',
+              icon: 'trash',
+              danger: true,
+              disabled: pickedPeople.length === 0,
+              onClick: () => edits.startDelete(pickedPeople),
+              testId: 'people-delete-selected',
+            },
+          ]}
+        />
+      )}
       {header}
       {gate.library.status === 'offline' && <LibraryOfflineNotice library={gate.library} />}
 
       {data.error && <ErrorState message={data.error} onRetry={data.reload} />}
       {enabled && working !== null && <FacePassProgress status={liveStatus} />}
-      {actionError && (
+      {(actionError ?? edits.error) && (
         <p className="error-text" role="alert">
-          {actionError}
+          {actionError ?? edits.error}
         </p>
       )}
       {data.loading && (
@@ -1014,41 +685,19 @@ export default function PeoplePage() {
                     key={person.id}
                     libraryId={gate.libraryId}
                     person={person}
+                    people={people}
                     expanded={expanded === person.id}
                     onToggle={() =>
                       setExpanded((current) => (current === person.id ? null : person.id))
                     }
-                    onRename={() => {
-                      setRenamingError(null);
-                      setRenaming(person);
-                    }}
-                    onMerge={() => {
-                      setMergingError(null);
-                      setMergeTarget('');
-                      setMerging(person);
-                    }}
+                    selecting={selecting}
+                    selected={picked.selected.has(person.id)}
+                    onSelect={(range) => picked.toggle(person.id, range)}
                     onDropPerson={(sourceId) => {
                       const source = people.find((p) => p.id === sourceId);
-                      if (!source || source.id === person.id) return;
-                      setMergingError(null);
-                      setDropMerge({ source, target: person });
+                      if (source && source.id !== person.id) edits.startDropMerge(source, person);
                     }}
-                    onDelete={() => {
-                      setDeletingError(null);
-                      setDeleteFaces(true);
-                      setDeleting(person);
-                    }}
-                    onUnassign={(faceId) => unassign(person.id, faceId)}
-                    onSetCover={(faceId) => setCover(person.id, faceId)}
-                    people={people}
-                    onMove={assign}
-                    onMoveToNew={startNewPerson}
-                    onDeleteFace={removeFace}
-                    gone={gone}
-                    bulkBusy={bulkBusy}
-                    onBulkMove={bulkAssign}
-                    onBulkUnassign={(faceIds) => bulkUnassign(person.id, faceIds)}
-                    onBulkDelete={startBulkDelete}
+                    edits={edits}
                   />
                 ))}
               </div>
@@ -1070,20 +719,20 @@ export default function PeoplePage() {
                 selection={poolSelection}
                 shown={shownIds}
                 all={unassignedIds}
-                busy={bulkBusy}
+                busy={edits.busy}
                 testId="unassigned-selection"
               >
                 <FacePersonPicker
                   people={people}
                   placeholder="Selected are…"
-                  onPick={(personId) => bulkAssign(chosenInPool(), personId)}
-                  onNewPerson={() => startNewPerson(chosenInPool())}
+                  onPick={(personId) => edits.moveFaces(chosenInPool(), personId)}
+                  onNewPerson={() => edits.startNewPerson(chosenInPool())}
                 />
                 <button
                   type="button"
                   className="button danger-button button-sm"
-                  onClick={() => startBulkDelete(chosenInPool())}
-                  disabled={bulkBusy}
+                  onClick={() => edits.startDeleteFaces(chosenInPool())}
+                  disabled={edits.busy}
                   data-testid="unassigned-delete-selected"
                 >
                   Delete {poolSelection.selected.size.toLocaleString()}
@@ -1101,13 +750,13 @@ export default function PeoplePage() {
                     <FacePersonPicker
                       people={people}
                       placeholder="Choose a person…"
-                      onPick={(personId) => assign(face.id, personId)}
-                      onNewPerson={() => startNewPerson([face.id])}
+                      onPick={(personId) => edits.moveFace(face.id, personId)}
+                      onNewPerson={() => edits.startNewPerson([face.id])}
                     />
                     <button
                       type="button"
                       className="button ghost-button button-sm"
-                      onClick={() => removeFace(face.id)}
+                      onClick={() => edits.deleteFace(face.id)}
                       title="Delete this face. Cairn will not suggest it again; the photo is kept."
                     >
                       Delete
@@ -1136,165 +785,7 @@ export default function PeoplePage() {
         </>
       )}
 
-      <PromptDialog
-        open={naming !== null}
-        title="New person"
-        label="Name"
-        initialValue=""
-        placeholder="Who is this?"
-        hint="Cairn will use this face to recognise them in your other photos."
-        confirmLabel="Add"
-        busy={namingBusy}
-        error={namingError}
-        onCancel={() => setNaming(null)}
-        onConfirm={submitNewPerson}
-        testId="new-person-dialog"
-      />
-
-      <PromptDialog
-        open={renaming !== null}
-        title="Rename person"
-        label="Name"
-        initialValue={renaming?.name ?? ''}
-        confirmLabel="Rename"
-        busy={renamingBusy}
-        error={renamingError}
-        onCancel={() => setRenaming(null)}
-        onConfirm={submitRename}
-        testId="rename-person-dialog"
-      />
-
-      <ConfirmDialog
-        open={dropMerge !== null}
-        title="Are these the same person?"
-        confirmLabel="Yes, merge"
-        busy={mergingBusy}
-        error={mergingError}
-        message={
-          <p>
-            Merge <strong>{dropMerge?.source.name || 'this group'}</strong> into{' '}
-            <strong>{dropMerge?.target.name || 'this group'}</strong>? Cairn will treat them as one
-            person from now on, use both sets of photos to recognise them, and join any other
-            unnamed group that looks like them. This cannot be undone.
-          </p>
-        }
-        onCancel={() => setDropMerge(null)}
-        onConfirm={confirmDropMerge}
-        testId="drop-merge-dialog"
-      />
-
-      <Dialog
-        open={merging !== null}
-        title={`Merge ${merging?.name ?? ''} into another person`}
-        onClose={() => setMerging(null)}
-        testId="merge-person-dialog"
-        footer={
-          <>
-            <button
-              type="button"
-              className="button"
-              onClick={() => setMerging(null)}
-              disabled={mergingBusy}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              className="button primary-button"
-              onClick={submitMerge}
-              disabled={mergingBusy || mergeTarget === ''}
-            >
-              {mergingBusy ? 'Merging…' : 'Merge'}
-            </button>
-          </>
-        }
-      >
-        <p>
-          Every face of <strong>{merging?.name}</strong> moves to the person you choose, and{' '}
-          <strong>{merging?.name}</strong> is removed. This cannot be undone.
-        </p>
-        <label className="dialog-label" htmlFor="merge-target">
-          Keep
-        </label>
-        <select
-          id="merge-target"
-          className="dialog-input"
-          value={mergeTarget}
-          onChange={(event) => setMergeTarget(event.target.value)}
-          disabled={mergingBusy}
-        >
-          <option value="">Choose a person…</option>
-          {mergeOptions.map((person) => (
-            <option key={person.id} value={person.id}>
-              {person.name}
-            </option>
-          ))}
-        </select>
-        {mergeOptions.length === 0 && (
-          <p className="muted">You need at least two people to merge.</p>
-        )}
-        {mergingError && (
-          <p className="error-text" role="alert">
-            {mergingError}
-          </p>
-        )}
-      </Dialog>
-
-      <ConfirmDialog
-        open={deleting !== null}
-        title="Delete this person?"
-        destructive
-        confirmLabel="Delete"
-        busy={deletingBusy}
-        error={deletingError}
-        message={
-          <>
-            <p>
-              <strong>{deleting?.name}</strong> will no longer be a person in this library. Your
-              photos are not touched.
-            </p>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={deleteFaces}
-                onChange={(e) => setDeleteFaces(e.target.checked)}
-                data-testid="delete-person-faces"
-              />
-              <span>
-                Also delete their {deleting?.face_count ?? 0}{' '}
-                {deleting?.face_count === 1 ? 'face' : 'faces'}
-              </span>
-            </label>
-            <p className="muted">
-              {deleteFaces
-                ? 'Cairn forgets these faces and will not group them again.'
-                : 'The faces go back to the pool and may be grouped again.'}
-            </p>
-          </>
-        }
-        onCancel={() => setDeleting(null)}
-        onConfirm={confirmDelete}
-        testId="delete-person-dialog"
-      />
-
-      <ConfirmDialog
-        open={bulkDeleting !== null}
-        title={`Delete ${facesLabel(bulkDeleting?.length ?? 0)}?`}
-        destructive
-        confirmLabel="Delete"
-        busy={bulkBusy}
-        error={bulkDeleteError}
-        message={
-          <p>
-            Cairn forgets {bulkDeleting?.length === 1 ? 'this face' : 'these faces'} and will not
-            suggest {bulkDeleting?.length === 1 ? 'it' : 'them'} again. The photos themselves are
-            not touched.
-          </p>
-        }
-        onCancel={() => setBulkDeleting(null)}
-        onConfirm={confirmBulkDelete}
-        testId="delete-faces-dialog"
-      />
+      {edits.dialogs}
 
       <ConfirmDialog
         open={purging}
