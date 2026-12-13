@@ -353,7 +353,8 @@ npm run format:check` and `go build ./... && go test ./...`, all green.
 
 ## Later phases (under design)
 
-Webhooks/Plugins, docker compose manifest, enhanced mobile/time views, physical
+Webhooks/Plugins (proposed in docs/designs/017-plugins.md), docker compose
+manifest, enhanced mobile/time views, physical
 privacy de-risking, native clients, and an OpenAPI-driven contract test suite
 for phase workers. Share links are now a web feature rather than a later server
 phase (Phase 23).
