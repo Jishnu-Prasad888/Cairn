@@ -41,7 +41,7 @@ interface Options {
   faceStatus?: unknown;
   faceStatusCode?: number;
   peopleList?: unknown;
-  unassignedFaces?: unknown;
+  unassignedFaces?: typeof unassigned;
   versions?: unknown;
   /** Make moving several faces to Mom fail. */
   failBulkMove?: boolean;
@@ -50,7 +50,24 @@ interface Options {
 }
 
 function setup(options: Options = {}) {
+  // Faces moved, taken off or deleted so far. Like the real server, later
+  // answers leave them out of the list they were in; the page reloads after
+  // every edit, so a list that still had them would bring them back.
+  const left = new Set<string>();
+  const remaining = <T extends { id: string }>(faces: T[]) => faces.filter((f) => !left.has(f.id));
+  const recordEdit = (url: string, init?: RequestInit) => {
+    const one = /\/faces\/([fu]\d)$/.exec(url)?.[1];
+    if (one && (init?.method === 'POST' || init?.method === 'DELETE')) left.add(one);
+    const several = /\/people\/p\d\/faces(\/remove)?$|\/lib1\/faces\/delete$/.test(url);
+    if (several && init?.method === 'POST' && !options.failBulkMove) {
+      const { face_ids } = JSON.parse(String(init.body)) as { face_ids: string[] };
+      face_ids.forEach((id) => left.add(id));
+    }
+    return undefined;
+  };
+
   const fn = mockApi([
+    recordEdit,
     (url) =>
       /\/libraries\/lib1\/ml\/faces(\?brief=1)?$/.test(url)
         ? json(options.faceStatus ?? status, options.faceStatusCode ?? 200)
@@ -86,9 +103,12 @@ function setup(options: Options = {}) {
       /\/libraries\/lib1\/people$/.test(url) ? json(options.peopleList ?? people) : undefined,
     (url) =>
       /\/libraries\/lib1\/faces$/.test(url)
-        ? json(options.unassignedFaces ?? unassigned)
+        ? json({ faces: remaining((options.unassignedFaces ?? unassigned).faces) })
         : undefined,
-    (url) => (/\/libraries\/lib1\/people\/p1$/.test(url) ? json(personDetail) : undefined),
+    (url) =>
+      /\/libraries\/lib1\/people\/p1$/.test(url)
+        ? json({ ...personDetail, faces: remaining(personDetail.faces) })
+        : undefined,
     (url) => (/\/people\/p1\/rename$/.test(url) ? json({ renamed: true }) : undefined),
     (url, init) =>
       /\/people\/p1\/cover$/.test(url) && init?.method === 'POST'
